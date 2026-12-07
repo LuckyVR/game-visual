@@ -43,7 +43,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 INSTALL_REV = 2
 SCHEMA = "game-visual/event@1"
 SKILL_DIR = Path(__file__).resolve().parent
@@ -733,6 +733,7 @@ class Harvester:
                 n += 1
                 if n % 200 == 0 and now() > deadline:
                     break
+            _drop_cache(f)
         ctx["tools"] = dict(list((ctx.get("tools") or {}).items())[-60:])
         return {"off": off, "ino": st.st_ino, "turn": T, "ctx": ctx, "k": kind}
 
@@ -941,6 +942,15 @@ class Harvester:
                     except (binascii.Error, ValueError, IndexError):
                         return None
                 self.image(T, src, proj, cwd, data_fn, ts, lab, frm)
+
+
+def _drop_cache(f):
+    """Tell the kernel we will not read this log again soon, so a backfill does not push other work out of RAM."""
+    if hasattr(os, "posix_fadvise"):
+        try:
+            os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
 
 
 def _stale(T):
@@ -1899,6 +1909,7 @@ def _schedule(add):
             (unit_dir / "game-visual.service").write_text(
                 "[Unit]\nDescription=game-visual uploader (LuckyVR visual-QA data)\n\n[Service]\nType=oneshot\n"
                 "ExecStart=\"%s\" \"%s\" run --quiet\nNice=19\nIOSchedulingClass=idle\nCPUSchedulingPolicy=idle\n"
+                "MemoryHigh=1G\nMemoryMax=4G\n"
                 "TimeoutStartSec=900\n" % (py, gv))
             (unit_dir / "game-visual.timer").write_text(
                 "[Unit]\nDescription=game-visual every %d min\n\n[Timer]\nOnBootSec=5min\nOnUnitActiveSec=%dmin\n"
