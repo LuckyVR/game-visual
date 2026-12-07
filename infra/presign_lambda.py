@@ -15,6 +15,8 @@ import hashlib
 import json
 import os
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import boto3
 from botocore.config import Config
@@ -25,16 +27,20 @@ KEY_HASHES = {h.strip() for h in os.environ.get("KEY_SHA256", "").split(",") if 
 REGION = os.environ.get("AWS_REGION", "us-east-2")
 # Regional virtual-hosted endpoint: the global s3.amazonaws.com name answers 307 for new non-us-east-1 buckets.
 S3 = boto3.client("s3", region_name=REGION, endpoint_url="https://s3.%s.amazonaws.com" % REGION,
-                  config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}))
+                  config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}, max_pool_connections=32))
 
 EXT_MIME = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp", "gif": "image/gif"}
 MAX_BLOB = 64 * 1024 * 1024
 MAX_EVENT = 4 * 1024 * 1024
-MAX_ITEMS = 100
+MAX_ITEMS = 1000  # a client batch is 10 events x up to 24 images (+ events) = up to 250 items
 EXPIRES = 900
 RE_SHA = re.compile(r"^[0-9a-f]{64}$")
 RE_SLUG = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 RE_DATE = re.compile(r"^20[2-9][0-9]-[01][0-9]-[0-3][0-9]$")
+RE_UA = re.compile(r"game-visual/(\d+)\.(\d+)\.(\d+)")
+# Clients older than MIN_CLIENT get 403 until MIN_CLIENT_UNTIL (epoch s); a 403 makes a client git-pull itself at once.
+MIN_CLIENT = tuple(int(x) for x in os.environ.get("MIN_CLIENT", "0.0.0").split("."))
+MIN_CLIENT_UNTIL = float(os.environ.get("MIN_CLIENT_UNTIL", "0") or 0)
 RE_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
@@ -82,6 +88,12 @@ def handler(event, context):
     key = headers.get("x-gv-key", "")
     if not key or hashlib.sha256(key.encode()).hexdigest() not in KEY_HASHES:
         return _resp(403, {"error": "forbidden"})
+    ua = headers.get("user-agent", "")[:80]
+    m = RE_UA.search(ua)
+    ver = tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+    if ver < MIN_CLIENT and time.time() < MIN_CLIENT_UNTIL:
+        print(json.dumps({"ua": ua, "refused": "update"}))
+        return _resp(403, {"error": "update", "min": ".".join(map(str, MIN_CLIENT))})
     if (event.get("requestContext", {}).get("http", {}).get("method") or "POST") != "POST":
         return _resp(405, {"error": "method"})
     body = event.get("body") or ""
@@ -92,5 +104,17 @@ def handler(event, context):
     except (ValueError, AttributeError):
         return _resp(400, {"error": "json"})
     if not isinstance(items, list) or len(items) > MAX_ITEMS:
+        print(json.dumps({"ua": ua, "bad": "items", "n": len(items) if isinstance(items, list) else -1}))
         return _resp(400, {"error": "items"})
-    return _resp(200, {"items": [_item(it) if isinstance(it, dict) else {"error": "item"} for it in items]})
+    def one(it):
+        if not isinstance(it, dict):
+            return {"error": "item"}
+        try:
+            return _item(it)
+        except Exception as e:  # one bad item must not fail the batch
+            return {"error": "internal: %s" % type(e).__name__}
+    with ThreadPoolExecutor(32) as pool:  # HeadObject per blob: keep a 250-item batch well under the timeout
+        out = list(pool.map(one, items))
+    errs = [o["error"] for o in out if o.get("error")]
+    print(json.dumps({"ua": ua, "n": len(items), "errors": len(errs), "first_error": errs[0] if errs else None}))
+    return _resp(200, {"items": out})

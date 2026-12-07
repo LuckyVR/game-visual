@@ -43,7 +43,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 INSTALL_REV = 2
 SCHEMA = "game-visual/event@1"
 SKILL_DIR = Path(__file__).resolve().parent
@@ -82,6 +82,7 @@ PROMPT_MAX = 2000
 IDLE_FLUSH_S = 15 * 60
 GAP_SPLIT_S = 20 * 60
 UPLOAD_WORKERS = 4
+PRESIGN_CHUNK = 200  # items per presign request (a batch of 10 events can carry ~250)
 REMIND_IDLE_S = 30 * 60
 STALE_FLUSH_S = 10 * 60
 MAX_CHUNK_AGE_S = 30 * 60
@@ -1159,12 +1160,30 @@ def push(deadline, only=None):
         if not items:
             continue
         try:
-            answers = presign(items)
+            answers = []
+            for j in range(0, len(items), PRESIGN_CHUNK):
+                answers += presign(items[j:j + PRESIGN_CHUNK])
         except urllib.error.HTTPError as e:
+            if e.code == 400 and len(batch) > 1:
+                # One bad event must not hold the queue: retry this batch's events one by one.
+                log("push: presign HTTP 400 for a batch of %d; retrying one by one" % len(batch))
+                for ep in batch:
+                    if now() > deadline:
+                        break
+                    r1 = push(deadline, only=[ep])
+                    for k in res:
+                        res[k] += r1[k]
+                pst = jload(STATE / "push.json", pst)
+                if res["errors"]:
+                    break
+                continue
             res["errors"] += 1
+            if e.code == 400:
+                _reject(batch[0], "presign HTTP 400")
+                continue
             if e.code == 403:
-                log("push: upload key rejected (rotated?); will self-update")
-                jsave(STATE / "update.json", {"t": 0})
+                log("push: upload refused (key rotated or client too old); updating now")
+                request_update()
             else:
                 log("push: presign HTTP %s" % e.code)
             _backoff(pst)
@@ -1174,13 +1193,15 @@ def push(deadline, only=None):
             log("push: presign failed: %r" % e)
             _backoff(pst)
             break
-        failed_events = set()
+        failed_events, bad_events = set(), set()
         blob_jobs, event_jobs = [], []
         for (kind, p, extra), it, ans in zip(refs, items, answers):
             if kind == "blob":
                 if ans.get("error"):
                     log("push: blob %s refused: %s" % (p.name, ans["error"]))
                     failed_events.add(extra)
+                    if not str(ans["error"]).startswith("internal"):
+                        bad_events.add(extra)
                 else:
                     blob_jobs.append((p, extra, EXT_MIME[it["ext"]], ans, it["sha256"]))
             elif ans.get("error"):
@@ -1214,6 +1235,8 @@ def push(deadline, only=None):
                 res["blobs"] += 1
                 _unlink(p)
             event_jobs = [j for j in event_jobs if j[0] not in failed_events]
+            for ep in bad_events:  # an image the endpoint will never accept: park the event instead of retrying forever
+                _reject(ep, "image refused by the endpoint")
             for job, n, err in ex.map(send, event_jobs):
                 if err:
                     res["errors"] += 1
@@ -1386,22 +1409,84 @@ def lower_priority():
         _cmd(["ionice", "-c3", "-p", str(os.getpid())], timeout=3)
 
 
-def self_update():
-    st = jload(STATE / "update.json", {})
-    if now() - st.get("t", 0) < 86400 or not (SKILL_DIR / ".git").exists() or not shutil.which("git"):
-        return
-    jsave(STATE / "update.json", {"t": now()})
+def _git(args, timeout=30):
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never", GIT_ASKPASS="", SSH_ASKPASS="")
     try:
-        r = subprocess.run(["git", "-C", str(SKILL_DIR), "pull", "--ff-only", "-q"], env=env, timeout=120,
-                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **_nowin())
-        log("self-update: rc=%s %s" % (r.returncode, r.stdout.decode("utf-8", "replace").strip()[:300]))
+        r = subprocess.run(["git", "-C", str(SKILL_DIR)] + args, env=env, timeout=timeout, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **_nowin())
+        return r.returncode, r.stdout.decode("utf-8", "replace").strip()
     except (OSError, subprocess.SubprocessError) as e:
-        log("self-update failed: %r" % e)
-        return
+        return -1, repr(e)
+
+
+def request_update():
+    """Make the next run check for an update even if it checked recently (e.g. the endpoint refused this client)."""
+    st = jload(STATE / "update.json", {})
+    st["next"] = 0
+    jsave(STATE / "update.json", st)
+
+
+def self_update(force=False):
+    """Check the skill's git remote (one cheap ls-remote, every update_check_s, default each run) and fast-forward
+    at once when it moved. Returns True when the code on disk changed, so the caller re-runs with the new code."""
+    st = jload(STATE / "update.json", {})
+    if os.environ.get("GV_NO_UPDATE") or not (SKILL_DIR / ".git").exists() or not shutil.which("git"):
+        return False
+    if not force and now() < st.get("next", 0):
+        return False
+    every = max(60.0, float(cfg().get("update_check_s") or 300))
+    st["next"] = now() + every - 30
+    st["checked"] = iso(now())
+    rc, head = _git(["rev-parse", "HEAD"], 10)
+    rcb, br = _git(["rev-parse", "--abbrev-ref", "HEAD"], 10)
+    if rc or rcb or br == "HEAD":
+        st["result"] = "not on a branch; not updating"
+        jsave(STATE / "update.json", st)
+        return False
+    rc, out = _git(["ls-remote", "origin", "refs/heads/" + br], 25)
+    remote = out.split()[0] if rc == 0 and out.split() else ""
+    st["head"], st["remote"] = head[:12], remote[:12]
+    if not re.match(r"^[0-9a-f]{40}$", remote):
+        st["result"] = "remote unreachable"
+        st["next"] = now() + 1800
+        jsave(STATE / "update.json", st)
+        return False
+    if remote == head:
+        st["result"] = "up to date"
+        jsave(STATE / "update.json", st)
+        return False
+    rc, out = _git(["fetch", "-q", "origin", br], 180)
+    if rc == 0:
+        rc, out = _git(["merge", "--ff-only", "-q", "FETCH_HEAD"], 60)
+        if rc:
+            rcs, dirty = _git(["status", "--porcelain", "--untracked-files=no"], 20)
+            if rcs == 0 and not dirty:  # managed install folder: local commits stay in the reflog
+                rc, out = _git(["reset", "-q", "--hard", "FETCH_HEAD"], 60)
+            else:
+                out = "local changes in %s; not updating" % SKILL_DIR
+    if rc:
+        st["result"] = "update failed: %s" % out[:200]
+        st["next"] = now() + 1800
+        log("self-update failed: %s" % out[:300])
+        jsave(STATE / "update.json", st)
+        return False
+    _rc, new = _git(["rev-parse", "HEAD"], 10)
+    st.update(head=new[:12], result="updated %s -> %s" % (head[:12], new[:12]), updated=iso(now()))
+    jsave(STATE / "update.json", st)
+    log("self-update: %s -> %s" % (head[:12], new[:12]))
     m = re.search(r"^INSTALL_REV = (\d+)", GV.read_text(encoding="utf-8"), re.M)
     if m and int(m.group(1)) > jload(STATE / "installed.json", {}).get("rev", INSTALL_REV):
         spawn_detached([bg_python(), str(GV), "install", "--quiet"])
+    return new != head
+
+
+def _rerun(args):
+    """Run gv.py again with the code now on disk (after a self-update), in this process where possible."""
+    argv = [sys.executable or "python3", str(GV)] + args
+    env = dict(os.environ, GV_REEXEC="1")
+    if IS_WIN:
+        return subprocess.call(argv, env=env, **_nowin())
+    os.execve(argv[0], argv, env)
 
 
 def cmd_run(a):
@@ -1410,11 +1495,19 @@ def cmd_run(a):
     lk = lock()
     if not lk:
         return 0
-    t0 = now()
-    status = {"started": iso(t0), "version": VERSION}
     try:
         lower_priority()
-        self_update()
+        changed = self_update() and not os.environ.get("GV_REEXEC")
+    except Exception as e:  # noqa: BLE001 - never let the updater stop the batch
+        log("self-update error: %r" % e)
+        changed = False
+    if changed:
+        _unlink(lk)
+        return _rerun(["run"] + (["--quiet"] if getattr(a, "quiet", False) else []))
+    t0 = now()
+    status = {"started": iso(t0), "version": VERSION, "rev": _git(["rev-parse", "--short=12", "HEAD"], 10)[1]
+              if (SKILL_DIR / ".git").exists() and shutil.which("git") else ""}
+    try:
         last_ok = jload(STATE / "status.json", {}).get("last_full", 0)
         if busy() and now() - last_ok < 6 * 3600:
             status["skipped"] = "busy"
@@ -2018,6 +2111,11 @@ def cmd_status(a):
         print("  last push: %s" % json.dumps(st["push"]))
     if ps.get("next", 0) > now():
         print("  upload paused until %s after %d error(s)" % (iso(ps["next"]), ps.get("fail", 0)))
+    up = jload(STATE / "update.json", {})
+    if up.get("checked"):
+        print("  self-update: %s (checked %s; local %s, remote %s%s)" % (
+            up.get("result", "-"), up["checked"], up.get("head", "-"), up.get("remote", "-"),
+            ", last update %s" % up["updated"] if up.get("updated") else ""))
     inst = jload(STATE / "installed.json", {})
     print("  installed: %s" % ("yes, %s" % iso(inst["t"]) if inst.get("t") else "no (run: gv.py install)"))
     print("  endpoint: %s   upload key: %s" % ("set" if cfg().get("endpoint") else "MISSING",

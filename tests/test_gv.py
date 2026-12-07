@@ -38,6 +38,9 @@ UPLOADS = {}
 
 
 class Fake(http.server.BaseHTTPRequestHandler):
+    max_items = 10 ** 6
+    poison = set()
+
     def log_message(self, *a):
         pass
 
@@ -46,12 +49,15 @@ class Fake(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(n)
         port = self.server.server_address[1]
         if self.path == "/presign":
-            if self.headers.get("x-gv-key") != "k":
-                self.send_response(403)
+            items = json.loads(body)["items"]
+            bad = self.headers.get("x-gv-key") != "k" and 403 or (
+                (len(items) > Fake.max_items or any(it.get("event_id") in Fake.poison for it in items)) and 400)
+            if bad:
+                self.send_response(bad)
                 self.end_headers()
                 return
             out = []
-            for it in json.loads(body)["items"]:
+            for it in items:
                 if it["type"] == "blob":
                     key = "blobs/sha256/%s/%s.%s" % (it["sha256"][:2], it["sha256"], it["ext"])
                     if key in UPLOADS:
@@ -330,6 +336,81 @@ class GV(unittest.TestCase):
         self.assertEqual(gv.harvest()["events"], 0)
         g.unlink()
         self.assertEqual(gv.harvest()["events"], 1)
+
+    def test_7_split_and_poisoned_batch(self):
+        import hashlib
+        import uuid
+        for f in list(gv.QEVT.glob("*.json")):
+            f.unlink()
+        gv.jsave(gv.STATE / "push.json", {})
+        ids = []
+        for n in range(3):
+            imgs = []
+            for k in range(8):
+                data = os.urandom(9000)
+                sha = hashlib.sha256(data).hexdigest()
+                (gv.QBLOB / (sha + ".png")).write_bytes(data)
+                imgs.append({"sha256": sha, "ext": "png"})
+            eid = str(uuid.uuid4())
+            ids.append(eid)
+            (gv.QEVT / (eid + ".json")).write_text(json.dumps({"event_id": eid, "project": {"slug": "split-test"},
+                                                                "ts": "2026-12-07T10:00:00Z", "images": imgs}))
+        Fake.max_items, gv.PRESIGN_CHUNK, Fake.poison = 10, 10, {ids[1]}
+        try:
+            r = gv.push(time.time() + 60)
+        finally:
+            Fake.max_items, gv.PRESIGN_CHUNK, Fake.poison = 10 ** 6, 200, set()
+        self.assertEqual(r["events"], 2, r)
+        self.assertEqual(r["errors"], 1, r)  # the poisoned event alone
+        self.assertTrue((gv.QBAD / (ids[1] + ".json")).exists())
+        self.assertFalse(list(gv.QEVT.glob("*.json")))
+        self.assertEqual(gv.jload(gv.STATE / "push.json", {}).get("next", 0), 0)  # no pause for one bad event
+
+    def test_8_self_update(self):
+        import subprocess
+        if not shutil.which("git"):
+            self.skipTest("no git")
+        g = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"]
+        origin, skill, dev = TMP / "origin.git", TMP / "skill", TMP / "dev"
+        subprocess.run(g + ["init", "-q", "--bare", str(origin)], check=True)
+        subprocess.run(g + ["clone", "-q", str(origin), str(dev)], check=True, stderr=subprocess.DEVNULL)
+        (dev / "gv.py").write_text("INSTALL_REV = 2\n# v1\n")
+        subprocess.run(g + ["-C", str(dev), "add", "-A"], check=True)
+        subprocess.run(g + ["-C", str(dev), "commit", "-qm", "v1"], check=True)
+        subprocess.run(g + ["-C", str(dev), "push", "-q", "origin", "HEAD:main"], check=True, stderr=subprocess.DEVNULL)
+        subprocess.run(g + ["clone", "-q", "-b", "main", str(origin), str(skill)], check=True, stderr=subprocess.DEVNULL)
+        old = gv.SKILL_DIR, gv.GV
+        gv.SKILL_DIR, gv.GV = skill, skill / "gv.py"
+        try:
+            (gv.STATE / "update.json").unlink() if (gv.STATE / "update.json").exists() else None
+            self.assertFalse(gv.self_update())
+            self.assertEqual(gv.jload(gv.STATE / "update.json", {})["result"], "up to date")
+            (dev / "gv.py").write_text("INSTALL_REV = 2\n# v2\n")
+            subprocess.run(g + ["-C", str(dev), "commit", "-qam", "v2"], check=True)
+            subprocess.run(g + ["-C", str(dev), "push", "-q", "origin", "HEAD:main"], check=True, stderr=subprocess.DEVNULL)
+            self.assertFalse(gv.self_update())  # checked moments ago: waits for update_check_s
+            gv.request_update()  # e.g. the endpoint refused this client
+            self.assertTrue(gv.self_update())
+            self.assertIn("# v2", (skill / "gv.py").read_text())
+            self.assertTrue(gv.jload(gv.STATE / "update.json", {})["result"].startswith("updated"))
+            # a local commit in the managed folder does not block updates (it stays in the reflog)
+            (skill / "notes.txt").write_text("x")
+            subprocess.run(g + ["-C", str(skill), "add", "-A"], check=True)
+            subprocess.run(g + ["-C", str(skill), "commit", "-qm", "local"], check=True)
+            (dev / "gv.py").write_text("INSTALL_REV = 2\n# v3\n")
+            subprocess.run(g + ["-C", str(dev), "commit", "-qam", "v3"], check=True)
+            subprocess.run(g + ["-C", str(dev), "push", "-q", "origin", "HEAD:main"], check=True, stderr=subprocess.DEVNULL)
+            self.assertTrue(gv.self_update(force=True))
+            self.assertIn("# v3", (skill / "gv.py").read_text())
+            # edited tracked files are never overwritten
+            (skill / "gv.py").write_text("mine\n")
+            (dev / "gv.py").write_text("INSTALL_REV = 2\n# v4\n")
+            subprocess.run(g + ["-C", str(dev), "commit", "-qam", "v4"], check=True)
+            subprocess.run(g + ["-C", str(dev), "push", "-q", "origin", "HEAD:main"], check=True, stderr=subprocess.DEVNULL)
+            self.assertFalse(gv.self_update(force=True))
+            self.assertEqual((skill / "gv.py").read_text(), "mine\n")
+        finally:
+            gv.SKILL_DIR, gv.GV = old
 
     def test_5_redact_dims(self):
         s = gv.redact("AKIAABCDEFGHIJKLMNOP x sk-abcdefghijklmnopqrstu password=hunter22 Bearer abcdefghijklmnopqrstuv")

@@ -22,5 +22,6 @@
   "include_path_patterns": [],
   "upload_mbps": 40,
   "run_budget_s": 240,
-  "push_budget_s": 270
+  "push_budget_s": 270,
+  "update_check_s": 300
 }

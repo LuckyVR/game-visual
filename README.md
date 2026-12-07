@@ -85,7 +85,10 @@ agent session logs (~/.claude*/projects, ~/.codex/sessions)      gv.py record (s
 - The presign endpoint (AWS Lambda, us-east-2) checks the team upload key and only hands out write-once forms
   for those two key layouts, pinned to the exact size and content type. Nothing can be listed or read through it.
   Developers need no AWS credentials.
-- The script updates itself (`git pull --ff-only`) once a day.
+- The script keeps itself current: every batch checks the skill's GitHub branch (one `git ls-remote`), fast-forwards when it
+  moved and re-runs the batch with the new code, so a fix pushed to `main` reaches every machine within about 5 minutes.
+  `gv.py status` shows the last check (`self-update: up to date | updated <old> -> <new> | ...`). A folder with edited
+  tracked files is never overwritten. The endpoint can make clients older than `MIN_CLIENT` update at once (admin, below).
 - Event format: `schema/event-v1.json`.
 
 ## Commands
@@ -103,5 +106,8 @@ gv.py run                       gv.py harvest --dry-run [--days N]   gv.py selft
 - The upload key is not in this repo. deploy.sh reads it from `GV_UPLOAD_KEY` or the admin's `~/.game-visual/config.json`
   and stores only its SHA-256 in the Lambda. Rotation: `GV_UPLOAD_KEY=<new> GV_EXTRA_KEY_SHA256=<sha256 of old> bash infra/deploy.sh`,
   share the new key (developers re-run `gv.py install --key <new>`), later re-run without the extra hash.
+- Force an update on old clients: set the Lambda env `MIN_CLIENT=<x.y.z>` and `MIN_CLIENT_UNTIL=<epoch s>`. Until then older
+  clients get 403 `{"error":"update"}`, which makes them pull at their next batch (nothing is lost; the queue waits).
+  The function logs one line per request with the client version (CloudWatch `/aws/lambda/game-visual-presign`).
 - Tests: `python3 -m unittest discover -s tests -v` (offline: synthetic logs, fake presign/S3 server, throwaway home).
 - Method sources: the evidence table behind every rule in the guide is kept in the team's internal repo.
