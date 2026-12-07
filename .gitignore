@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+*.gv-bak
+*.tmp

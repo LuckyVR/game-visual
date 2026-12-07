@@ -1,0 +1,26 @@
+{
+  "endpoint": "https://opdzk5xzydnrfekbpdbmnqvjz40amztl.lambda-url.us-east-2.on.aws/",
+  "upload_key": "",
+  "schedule_minutes": 5,
+  "backfill_days": 7,
+  "max_queue_gb": 4,
+  "busy_cpu_ratio": 0.6,
+  "deny_path_patterns": [
+    "faceninja",
+    "face-ninja",
+    "metahuman-forge",
+    "/fn-ios",
+    "/fn-",
+    "fn-creator"
+  ],
+  "extra_claude_roots": [
+    "~/.claude-accounts/*/projects"
+  ],
+  "extra_codex_roots": [
+    "~/.local/share/orca/codex-runtime-home/home/sessions"
+  ],
+  "include_path_patterns": [],
+  "upload_mbps": 40,
+  "run_budget_s": 240,
+  "push_budget_s": 270
+}

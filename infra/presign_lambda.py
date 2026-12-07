@@ -1,0 +1,96 @@
+"""game-visual presign endpoint (AWS Lambda, Python 3.12, behind a Lambda function URL).
+
+A client holding the team upload key asks for upload slots; the function answers with S3 presigned POST forms.
+Keys are built here from validated input, so a client can only write
+  blobs/sha256/<2>/<sha256>.<ext>                                  (images, deduplicated by content hash)
+  events/v1/project=<slug>/date=<YYYY-MM-DD>/<event_id>.json       (one judgement / view event)
+and each form pins the exact byte size and content type. Nothing can be read or listed through this function.
+
+Request:  POST, header x-gv-key: <upload key>, body {"items": [{"type": "blob", "sha256": .., "ext": "png", "size": ..},
+                                                                {"type": "event", "project": .., "date": .., "event_id": .., "size": ..}]}
+Response: {"items": [{"exists": true} | {"url": .., "fields": {..}} | {"error": ..}]}  (same order)
+"""
+import base64
+import hashlib
+import json
+import os
+import re
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
+
+BUCKET = os.environ["BUCKET"]
+KEY_HASHES = {h.strip() for h in os.environ.get("KEY_SHA256", "").split(",") if h.strip()}
+REGION = os.environ.get("AWS_REGION", "us-east-2")
+# Regional virtual-hosted endpoint: the global s3.amazonaws.com name answers 307 for new non-us-east-1 buckets.
+S3 = boto3.client("s3", region_name=REGION, endpoint_url="https://s3.%s.amazonaws.com" % REGION,
+                  config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}))
+
+EXT_MIME = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp", "gif": "image/gif"}
+MAX_BLOB = 64 * 1024 * 1024
+MAX_EVENT = 4 * 1024 * 1024
+MAX_ITEMS = 100
+EXPIRES = 900
+RE_SHA = re.compile(r"^[0-9a-f]{64}$")
+RE_SLUG = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+RE_DATE = re.compile(r"^20[2-9][0-9]-[01][0-9]-[0-3][0-9]$")
+RE_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def _resp(code, body):
+    return {"statusCode": code, "headers": {"content-type": "application/json"}, "body": json.dumps(body)}
+
+
+def _form(key, mime, size):
+    return S3.generate_presigned_post(
+        Bucket=BUCKET, Key=key, Fields={"Content-Type": mime},
+        Conditions=[{"Content-Type": mime}, ["content-length-range", size, size]], ExpiresIn=EXPIRES)
+
+
+def _exists(key):
+    try:
+        S3.head_object(Bucket=BUCKET, Key=key)
+        return True
+    except ClientError:
+        return False
+
+
+def _item(it):
+    t = it.get("type")
+    size = it.get("size")
+    if not isinstance(size, int) or size <= 0:
+        return {"error": "size"}
+    if t == "blob":
+        sha, ext = str(it.get("sha256", "")), str(it.get("ext", "")).lower()
+        if not RE_SHA.match(sha) or ext not in EXT_MIME or size > MAX_BLOB:
+            return {"error": "invalid blob"}
+        key = f"blobs/sha256/{sha[:2]}/{sha}.{ext}"
+        if _exists(key):
+            return {"exists": True}
+        return _form(key, EXT_MIME[ext], size)
+    if t == "event":
+        slug, date, eid = str(it.get("project", "")), str(it.get("date", "")), str(it.get("event_id", ""))
+        if not RE_SLUG.match(slug) or not RE_DATE.match(date) or not RE_ID.match(eid) or size > MAX_EVENT:
+            return {"error": "invalid event"}
+        return _form(f"events/v1/project={slug}/date={date}/{eid}.json", "application/json", size)
+    return {"error": "type"}
+
+
+def handler(event, context):
+    headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
+    key = headers.get("x-gv-key", "")
+    if not key or hashlib.sha256(key.encode()).hexdigest() not in KEY_HASHES:
+        return _resp(403, {"error": "forbidden"})
+    if (event.get("requestContext", {}).get("http", {}).get("method") or "POST") != "POST":
+        return _resp(405, {"error": "method"})
+    body = event.get("body") or ""
+    if event.get("isBase64Encoded"):
+        body = base64.b64decode(body).decode("utf-8", "replace")
+    try:
+        items = json.loads(body).get("items", [])
+    except (ValueError, AttributeError):
+        return _resp(400, {"error": "json"})
+    if not isinstance(items, list) or len(items) > MAX_ITEMS:
+        return _resp(400, {"error": "items"})
+    return _resp(200, {"items": [_item(it) if isinstance(it, dict) else {"error": "item"} for it in items]})
