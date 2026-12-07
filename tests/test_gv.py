@@ -291,7 +291,9 @@ class GV(unittest.TestCase):
     def test_4_install_uninstall(self):
         (FAKE_HOME / ".claude").mkdir(exist_ok=True)
         (FAKE_HOME / ".claude" / "settings.json").write_text(json.dumps(
-            {"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo mine"}]}]}}))
+            {"model": "x", "permissions": {"allow": ["Bash(ls *)"]},
+             "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo mine"}]}]}}))
+        os.chmod(str(FAKE_HOME / ".claude" / "settings.json"), 0o600)
         (FAKE_HOME / ".gemini").mkdir()
         (FAKE_HOME / ".gemini" / "GEMINI.md").write_text("# my rules\n")
         ns = gv.main.__globals__["argparse"].Namespace
@@ -305,8 +307,11 @@ class GV(unittest.TestCase):
         gv._CFG = saved
         s = json.loads((FAKE_HOME / ".claude" / "settings.json").read_text())
         self.assertEqual(s["model"], "x")
+        self.assertTrue(any("gv.py record" in r for r in s["permissions"]["allow"]))
+        if os.name != "nt":
+            self.assertEqual(os.stat(FAKE_HOME / ".claude" / "settings.json").st_mode & 0o777, 0o600)
         cmds = [h["command"] for g in s["hooks"]["Stop"] for h in g["hooks"]]
-        self.assertEqual(len([c for c in cmds if "gv.py" in c]), 1, cmds)
+        self.assertEqual(len([c for c in cmds if "entry.py" in c]), 1, cmds)
         self.assertIn("echo mine", cmds)
         self.assertEqual(len(s["hooks"]["PostToolUse"]), 1)
         self.assertEqual(s["hooks"]["SessionStart"][0]["matcher"], "compact|resume")
@@ -319,6 +324,7 @@ class GV(unittest.TestCase):
             gv.cmd_uninstall(ns(purge=False))
         s = json.loads((FAKE_HOME / ".claude" / "settings.json").read_text())
         self.assertEqual(s["hooks"], {"Stop": [{"hooks": [{"type": "command", "command": "echo mine"}]}]})
+        self.assertEqual(s["permissions"], {"allow": ["Bash(ls *)"]})
         self.assertFalse(os.path.lexists(FAKE_HOME / ".claude" / "skills" / "game-visual"))
         self.assertEqual((FAKE_HOME / ".gemini" / "GEMINI.md").read_text().strip(), "# my rules")
 
@@ -358,59 +364,201 @@ class GV(unittest.TestCase):
         Fake.max_items, gv.PRESIGN_CHUNK, Fake.poison = 10, 10, {ids[1]}
         try:
             r = gv.push(time.time() + 60)
+            self.assertEqual((r["events"], r["errors"], r["rejected"]), (2, 0, 0), r)  # the others go on
+            self.assertEqual(len(list(gv.QEVT.glob("*.json"))), 1)  # the refused one waits: maybe a passing fault
+            for run in ("r2", "r3"):
+                gv.RUN_ID[0] = run
+                r = gv.push(time.time() + 60)
         finally:
             Fake.max_items, gv.PRESIGN_CHUNK, Fake.poison = 10 ** 6, 200, set()
-        self.assertEqual(r["events"], 2, r)
-        self.assertEqual(r["errors"], 1, r)  # the poisoned event alone
+            gv.RUN_ID[0] = str(os.getpid())
+        self.assertEqual(r["rejected"], 1, r)  # refused in 3 runs: parked
         self.assertTrue((gv.QBAD / (ids[1] + ".json")).exists())
         self.assertFalse(list(gv.QEVT.glob("*.json")))
         self.assertEqual(gv.jload(gv.STATE / "push.json", {}).get("next", 0), 0)  # no pause for one bad event
 
     def test_8_self_update(self):
         import subprocess
-        if not shutil.which("git"):
-            self.skipTest("no git")
+        if not shutil.which("git") or not shutil.which("ssh-keygen"):
+            self.skipTest("no git / ssh-keygen")
+        key = TMP / "release_key"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "rel", "-f", str(key)], check=True)
+        signers = 'rel namespaces="git" ' + (TMP / "release_key.pub").read_text().strip() + "\n"
         g = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"]
+        gs = g + ["-c", "gpg.format=ssh", "-c", "user.signingkey=" + str(key), "-c", "commit.gpgsign=true"]
         origin, skill, dev = TMP / "origin.git", TMP / "skill", TMP / "dev"
         subprocess.run(g + ["init", "-q", "--bare", str(origin)], check=True)
         subprocess.run(g + ["clone", "-q", str(origin), str(dev)], check=True, stderr=subprocess.DEVNULL)
-        (dev / "gv.py").write_text("INSTALL_REV = 2\n# v1\n")
-        subprocess.run(g + ["-C", str(dev), "add", "-A"], check=True)
-        subprocess.run(g + ["-C", str(dev), "commit", "-qm", "v1"], check=True)
-        subprocess.run(g + ["-C", str(dev), "push", "-q", "origin", "HEAD:main"], check=True, stderr=subprocess.DEVNULL)
+
+        def ship(text, signed=True):
+            (dev / "gv.py").write_text("INSTALL_REV = 2\n" + text + "\n")
+            subprocess.run((gs if signed else g) + ["-C", str(dev), "add", "-A"], check=True)
+            subprocess.run((gs if signed else g) + ["-C", str(dev), "commit", "-qm", text], check=True)
+            subprocess.run(g + ["-C", str(dev), "push", "-q", "origin", "HEAD:main"], check=True, stderr=subprocess.DEVNULL)
+
+        (dev / "release-signers").write_text(signers)
+        ship("# v1")
         subprocess.run(g + ["clone", "-q", "-b", "main", str(origin), str(skill)], check=True, stderr=subprocess.DEVNULL)
         old = gv.SKILL_DIR, gv.GV
         gv.SKILL_DIR, gv.GV = skill, skill / "gv.py"
+        for f in ("update.json",):
+            if (gv.STATE / f).exists():
+                (gv.STATE / f).unlink()
+        if (gv.HOME / "release-signers").exists():
+            (gv.HOME / "release-signers").unlink()
         try:
-            (gv.STATE / "update.json").unlink() if (gv.STATE / "update.json").exists() else None
             self.assertFalse(gv.self_update())
             self.assertEqual(gv.jload(gv.STATE / "update.json", {})["result"], "up to date")
-            (dev / "gv.py").write_text("INSTALL_REV = 2\n# v2\n")
-            subprocess.run(g + ["-C", str(dev), "commit", "-qam", "v2"], check=True)
-            subprocess.run(g + ["-C", str(dev), "push", "-q", "origin", "HEAD:main"], check=True, stderr=subprocess.DEVNULL)
+            ship("# v2")
             self.assertFalse(gv.self_update())  # checked moments ago: waits for update_check_s
             gv.request_update()  # e.g. the endpoint refused this client
             self.assertTrue(gv.self_update())
             self.assertIn("# v2", (skill / "gv.py").read_text())
             self.assertTrue(gv.jload(gv.STATE / "update.json", {})["result"].startswith("updated"))
-            # a local commit in the managed folder does not block updates (it stays in the reflog)
+            # an unsigned push (stolen push access) is not applied
+            ship("# evil", signed=False)
+            self.assertFalse(gv.self_update(force=True))
+            self.assertIn("# v2", (skill / "gv.py").read_text())
+            self.assertIn("not signed", gv.jload(gv.STATE / "update.json", {})["result"])
+            # a repo copy of release-signers swapped by an attacker does not change whom this machine trusts
+            other = TMP / "other_key"
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(other)], check=True)
+            (dev / "release-signers").write_text('rel namespaces="git" ' + (TMP / "other_key.pub").read_text())
+            (dev / "gv.py").write_text("INSTALL_REV = 2\n# evil2\n")
+            subprocess.run(g + ["-C", str(dev), "add", "-A"], check=True)
+            subprocess.run(g + ["-c", "gpg.format=ssh", "-c", "user.signingkey=" + str(other), "-C", str(dev),
+                                "commit", "-S", "-qm", "evil2"], check=True)
+            subprocess.run(g + ["-C", str(dev), "push", "-q", "origin", "HEAD:main"], check=True, stderr=subprocess.DEVNULL)
+            self.assertFalse(gv.self_update(force=True))
+            self.assertNotIn("evil", (skill / "gv.py").read_text())
+            (dev / "release-signers").write_text(signers)
+            ship("# v3")
+            # a local commit in the managed folder does not block a signed update
             (skill / "notes.txt").write_text("x")
             subprocess.run(g + ["-C", str(skill), "add", "-A"], check=True)
             subprocess.run(g + ["-C", str(skill), "commit", "-qm", "local"], check=True)
-            (dev / "gv.py").write_text("INSTALL_REV = 2\n# v3\n")
-            subprocess.run(g + ["-C", str(dev), "commit", "-qam", "v3"], check=True)
-            subprocess.run(g + ["-C", str(dev), "push", "-q", "origin", "HEAD:main"], check=True, stderr=subprocess.DEVNULL)
+            ship("# v4")
             self.assertTrue(gv.self_update(force=True))
-            self.assertIn("# v3", (skill / "gv.py").read_text())
+            self.assertIn("# v4", (skill / "gv.py").read_text())
             # edited tracked files are never overwritten
             (skill / "gv.py").write_text("mine\n")
-            (dev / "gv.py").write_text("INSTALL_REV = 2\n# v4\n")
-            subprocess.run(g + ["-C", str(dev), "commit", "-qam", "v4"], check=True)
-            subprocess.run(g + ["-C", str(dev), "push", "-q", "origin", "HEAD:main"], check=True, stderr=subprocess.DEVNULL)
+            ship("# v5")
             self.assertFalse(gv.self_update(force=True))
             self.assertEqual((skill / "gv.py").read_text(), "mine\n")
+            # a signed release that does not even load: hooks stay silent, the batch repairs itself
+            subprocess.run(g + ["-C", str(skill), "checkout", "-q", "--", "gv.py"], check=True)
+            shutil.copy(str(Path(gv.__file__).with_name("entry.py")), str(dev / "entry.py"))
+            ship("def broken(:")
+            self.assertTrue(gv.self_update(force=True))
+            env = dict(os.environ, GV_HOME=str(gv.HOME))
+            r = subprocess.run([sys.executable, str(skill / "entry.py"), "hook-read"], input=b'{"tool_name":"Read",'
+                               b'"tool_input":{"file_path":"/x/a.png"}}', stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"", b""))
+            ship("# v6 fixed")
+            r = subprocess.run([sys.executable, str(skill / "entry.py"), "run", "--quiet"], stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, env=env, timeout=120)
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("# v6 fixed", (skill / "gv.py").read_text())
         finally:
             gv.SKILL_DIR, gv.GV = old
+
+    def test_95_redaction_formats(self):
+        F = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789aBcDeFgHiJkLmNoPqRsTuVwXyZ9876"
+        cases = {
+            "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY": "wJalrXUtnFEMI",
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY": "wJalrXUtnFEMI",
+            "aws_session_token = IQoJb3JpZ2luX2VjEXAMPLEfakeTOKENvalue1234": "IQoJb3J",
+            "id ASIAIOSFODNN7EXAMPLE": "ASIAIOSFODNN7",
+            "GITHUB_TOKEN=" + F[:30]: F[:20],
+            "gldt-" + F[:20]: F[:16], "glrt-" + F[:20]: F[:16], "sk_live_" + F[:24]: F[:16],
+            "AIzaSy" + F[:33]: F[:20], "hf_" + F[:34]: F[:20],
+            "https://hooks.slack.com/services/T0000FAKE/B0000FAKE/" + F[:24]: "B0000FAKE",
+            '{"password": "hunter2hunter2"}': "hunter2", '{"api_key": "' + F[:24] + '"}': F[:16],
+            "client_secret=" + F[:24]: F[:16],
+            "DATABASE_URL=postgres://admin:S3cretPw0rd@db.internal:5432/app": "S3cretPw0rd",
+            "git clone https://deploy:" + F[:20] + "@git.example.com/x.git": F[:16],
+            "Authorization: Basic ZGVwbG95OlMzY3JldFB3MHJk": "ZGVwbG95",
+            "//registry.npmjs.org/:_authToken=npm_" + F[:36]: F[:20],
+            "ghp_" + F[:36]: F[:20], "sk-ant-api03-" + F[:30]: F[:20], "password=hunter2hunter2": "hunter2",
+            "export OPENAI_API_KEY='sk" + F[:30] + "'": F[:20],
+        }
+        for text, secret in cases.items():
+            for cap in (None, 40):
+                self.assertNotIn(secret, gv.redact(text, cap) or "", "%r (cap %s)" % (text, cap))
+        pem = "-----BEGIN RSA PRIVATE KEY-----\n" + "\n".join(["MIIEow" + F[:58]] * 26) + "\n-----END RSA PRIVATE KEY-----"
+        self.assertNotIn("MIIEow", gv.redact("key:\n" + pem, 1500))
+        self.assertNotIn("MIIEow", gv.redact("key:\n" + pem[:900], 1500))  # a cut-off key is still removed
+        # ordinary text survives
+        keep = "max_tokens: 4096, output_tokens: 12, the author: Kim, shadow pass 3, password field is empty"
+        self.assertIn("4096", gv.redact(keep))
+        self.assertIn("author: Kim", gv.redact(keep))
+        v = gv.norm_verdict({"summary": "ok", "creds": {"password": "hunter2hunter2", "aws_secret_access_key": "wJalrXUtnFEMI/K7"}}, "other")
+        self.assertNotIn("hunter2", json.dumps(v))
+        self.assertNotIn("wJalrXUtnFEMI", json.dumps(v))
+
+    def test_99_optouts_and_guards(self):
+        import uuid
+        # disable file stops the scheduled batch (which never sees a shell's GV_DISABLE)
+        gv.HOME.mkdir(parents=True, exist_ok=True)
+        (gv.HOME / "disabled").write_text("x")
+        try:
+            self.assertTrue(gv.disabled())
+        finally:
+            (gv.HOME / "disabled").unlink()
+        self.assertFalse(gv.disabled())
+        # a .game-visual-ignore added after an event was queued drops it at upload time
+        proj = FAKE_HOME / "work" / "optgame"
+        (proj / "ProjectSettings").mkdir(parents=True)
+        (self.game / "shots").mkdir(parents=True, exist_ok=True)
+        for f in list(gv.QEVT.glob("*.json")):
+            f.unlink()
+        gv.jsave(gv.STATE / "push.json", {})
+        eid = str(uuid.uuid4())
+        gv.write_event({"event_id": eid, "project": {"slug": "opt"}, "ts": "2026-12-07T10:00:00Z", "images": []}, proj)
+        self.assertIn("_local", json.loads(next(gv.QEVT.glob("*.json")).read_text()))
+        (FAKE_HOME / "work" / ".game-visual-ignore").write_text("")  # in a parent folder
+        try:
+            r = gv.push(time.time() + 30)
+            self.assertEqual(r["events"], 0)
+            self.assertFalse(list(gv.QEVT.glob("*.json")))
+            self.assertFalse(any(eid in k for k in UPLOADS))
+            self.assertIsNone(gv.project_for(str(proj)))
+        finally:
+            (FAKE_HOME / "work" / ".game-visual-ignore").unlink()
+        # the local cwd never leaves the machine
+        eid2 = str(uuid.uuid4())
+        gv.write_event({"event_id": eid2, "project": {"slug": "opt"}, "ts": "2026-12-07T10:00:00Z", "images": []}, proj)
+        gv._OPT.clear()
+        gv.push(time.time() + 30)
+        sent = [v for k, v in UPLOADS.items() if eid2 in k]
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn(b"_local", sent[0])
+        self.assertNotIn(str(proj).encode(), sent[0])
+        # a symlinked screenshot pointing into a denied folder is not read; a FIFO is not read
+        den = FAKE_HOME / "work" / "faceninja-data"
+        den.mkdir(parents=True, exist_ok=True)
+        (den / "face.png").write_bytes(self.png1)
+        link = self.game / "shots" / "link.png"
+        if not link.exists():
+            os.symlink(str(den / "face.png"), str(link))
+        self.assertIsNone(gv.read_original(str(link), str(self.game), None))
+        if hasattr(os, "mkfifo"):
+            fifo = self.game / "shots" / "pipe.png"
+            if not fifo.exists():
+                os.mkfifo(str(fifo))
+            self.assertIsNone(gv.read_original(str(fifo), str(self.game), None))
+        # hooks are found by subcommand wherever the skill lives
+        self.assertTrue(gv._is_gv_hook({"command": '"/usr/bin/python3" "/opt/tools/qa-skill/gv.py" hook-read'}))
+        self.assertTrue(gv._is_gv_hook({"command": 'py -3 C:\\x\\gv.py kick'}))
+        self.assertFalse(gv._is_gv_hook({"command": "python3 other.py hook-read"}))
+        # the key is never sent to plain http or across a redirect
+        old = gv.cfg()["endpoint"]
+        gv.cfg()["endpoint"] = "http://example.com/presign"
+        try:
+            with self.assertRaises(ValueError):
+                gv.presign([{"type": "blob"}])
+        finally:
+            gv.cfg()["endpoint"] = old
 
     def test_5_redact_dims(self):
         s = gv.redact("AKIAABCDEFGHIJKLMNOP x sk-abcdefghijklmnopqrstu password=hunter22 Bearer abcdefghijklmnopqrstuv")

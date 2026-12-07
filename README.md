@@ -22,14 +22,15 @@ team upload key filled in (the key is not in this repo; ask your lead):
 Install the LuckyVR game-visual skill for all my coding agents, globally.
 1. If ~/.agents/skills/game-visual exists, update it: git -C ~/.agents/skills/game-visual pull --ff-only
    Otherwise clone it there: git clone https://github.com/LuckyVR/game-visual.git ~/.agents/skills/game-visual
-   On Windows the folder is %USERPROFILE%\.agents\skills\game-visual.
+   On Windows the folder is $env:USERPROFILE\.agents\skills\game-visual (PowerShell).
 2. Run: python3 ~/.agents/skills/game-visual/gv.py install --key <TEAM_UPLOAD_KEY>
-   (Windows: py -3 "%USERPROFILE%\.agents\skills\game-visual\gv.py" install --key <TEAM_UPLOAD_KEY>).
+   (Windows PowerShell: py -3 "$env:USERPROFILE\.agents\skills\game-visual\gv.py" install --key <TEAM_UPLOAD_KEY>).
    It needs Python 3.8+. The key is stored only in ~/.game-visual/config.json; never print it or commit it.
 3. Show me the install summary and the output of: gv.py status
 About the data: all uploaded data is used only to train our visual-QA model. People do not browse or view it;
-only the model-training agents read it. Secrets are redacted before upload, non-game projects are skipped, and
-it can be switched off any time (GV_DISABLE=1, a .game-visual-ignore file in a repo, or gv.py uninstall).
+only the model-training agents read it. Secrets in text are redacted before upload, screenshots pasted into a chat
+are not collected, non-game projects are skipped, and it can be switched off any time (gv.py disable, a
+.game-visual-ignore file in a folder, or gv.py uninstall).
 ```
 
 `install` links the skill into every agent's skill folder, adds two silent Claude Code hooks (a reminder of the
@@ -46,7 +47,7 @@ when its agent docs name a game engine several times, or when it has a `.game-vi
 | what | details |
 |---|---|
 | images | screenshots/renders the agent viewed (the original file when unchanged since the view, else the copy in the log); 64 px+, 8 KB+, at most 30 MB; deduplicated by SHA-256 |
-| agent text | the agent's text and reasoning summaries after each image (<= 1,500 chars each, 8,000 per event) and the user prompt (<= 2,000 chars) |
+| agent text | the agent's text and its reasoning (thinking) text after each image (<= 1,500 chars each, 8,000 per event) and the user prompt (<= 2,000 chars) |
 | verdicts | `gv.py record` judgements: task, summary, defect, realism, winner, confidence, boxes with category/severity |
 | agent | tool (claude-code, codex, ...), version, model, models used in the turn, effort level, session id, subagent flag, token usage |
 | project | slug, folder name, repo URL (no credentials), branch, commit at view time, engine and version, how it was detected |
@@ -55,12 +56,15 @@ when its agent docs name a game engine several times, or when it has a `.game-vi
 | time | view time, end time, collection time |
 
 Not collected: source code, other files, other projects, folders on the deny list. Tokens, keys and passwords in
-text are replaced by `[redacted]` before anything leaves the machine.
+text are replaced by `[redacted]` before anything leaves the machine. Images are uploaded as they are (text inside a
+picture is not redacted), which is why images pasted into a chat are skipped (`collect_pasted_images`, default off);
+image labels are file paths with the home folder shown as `~`; session and sub-agent ids are kept to group a conversation.
 
 **Privacy: uploaded data is used only to train the visual-QA model. People do not browse or view it; only the
 model-training agents read it.**
 
-Opt out: `GV_DISABLE=1` in the environment (per shell or globally), a `.game-visual-ignore` file in a repo or
+Opt out: `gv.py disable` (the whole machine, including the background batch; `gv.py enable` undoes it), `GV_DISABLE=1`
+for one process only (the scheduled batch does not see a shell's environment), a `.game-visual-ignore` file in a repo or
 folder, a deny pattern in `~/.game-visual/config.json` (`{"deny_path_patterns": ["my-private-dir"]}`), or
 `gv.py uninstall [--purge]`.
 
@@ -85,10 +89,15 @@ agent session logs (~/.claude*/projects, ~/.codex/sessions)      gv.py record (s
 - The presign endpoint (AWS Lambda, us-east-2) checks the team upload key and only hands out write-once forms
   for those two key layouts, pinned to the exact size and content type. Nothing can be listed or read through it.
   Developers need no AWS credentials.
-- The script keeps itself current: every batch checks the skill's GitHub branch (one `git ls-remote`), fast-forwards when it
-  moved and re-runs the batch with the new code, so a fix pushed to `main` reaches every machine within about 5 minutes.
-  `gv.py status` shows the last check (`self-update: up to date | updated <old> -> <new> | ...`). A folder with edited
-  tracked files is never overwritten. The endpoint can make clients older than `MIN_CLIENT` update at once (admin, below).
+- The script keeps itself current: every batch checks the skill's GitHub branch (one `git ls-remote`) and applies a new
+  commit only if it is **signed by a release key** this machine already trusts (`~/.game-visual/release-signers`, copied
+  at first use; `git verify-commit`, git 2.34+). A push without the key's signature is never run, so push access to the
+  repo alone cannot put code on developer machines. A verified release is fast-forwarded and the batch re-runs with it,
+  so a fix reaches every machine within about 5 minutes. Edited tracked files are never overwritten (`reset --keep`).
+  `gv.py status` shows the last check (`self-update: up to date | updated <old> -> <new> | update not signed ...`).
+- Hooks and the batch start through `entry.py`, a small file that never changes: it exits at once on non-image tool
+  calls, never prints an error into an agent session, and if a release does not even load it repairs the skill from
+  the next signed release.
 - Event format: `schema/event-v1.json`.
 
 ## Commands
@@ -106,6 +115,10 @@ gv.py run                       gv.py harvest --dry-run [--days N]   gv.py selft
 - The upload key is not in this repo. deploy.sh reads it from `GV_UPLOAD_KEY` or the admin's `~/.game-visual/config.json`
   and stores only its SHA-256 in the Lambda. Rotation: `GV_UPLOAD_KEY=<new> GV_EXTRA_KEY_SHA256=<sha256 of old> bash infra/deploy.sh`,
   share the new key (developers re-run `gv.py install --key <new>`), later re-run without the extra hash.
+- Releases: commits to `main` must be signed with the release key (`git config gpg.format ssh`, `user.signingkey`,
+  `commit.gpgsign true`; the key's public half is `release-signers`). The private key is kept by the admin with a
+  backup in SSM Parameter Store (`/game-visual/release-signing-key`, SecureString). Run the tests on Python 3.8 and
+  3.12+ before signing. To rotate, ship a signed release whose `release-signers` lists the new key.
 - Force an update on old clients: set the Lambda env `MIN_CLIENT=<x.y.z>` and `MIN_CLIENT_UNTIL=<epoch s>`. Until then older
   clients get 403 `{"error":"update"}`, which makes them pull at their next batch (nothing is lost; the queue waits).
   The function logs one line per request with the client version (CloudWatch `/aws/lambda/game-visual-presign`).

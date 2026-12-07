@@ -23,5 +23,6 @@
   "upload_mbps": 40,
   "run_budget_s": 240,
   "push_budget_s": 270,
-  "update_check_s": 300
+  "update_check_s": 300,
+  "collect_pasted_images": false
 }

@@ -118,7 +118,7 @@ Not defects [T4]
 - Severity 2, noticeable: a player sees it in normal play. It hurts believability or readability, but the scene still works. [S1]
 - Severity 3, breaks the scene or blocks play: obvious at first glance, or it gives the frame away on its own (black or missing ground, unreadable HUD, wrong subject). [S1]
 - Confidence is 0-1: your probability that the call (defect yes/no, winner) is right. 0.9+ means you can point at pixels and ruled out the section 7 causes. 0.7 is likely with one check left. 0.5 is a coin flip: answer "tie" or say you can't tell. Never use 1.0. Judge models are often overconfident; lower it when you did not crop and check. [S2]
-- If the capture is invalid (black, incomplete, wrong window, not comparable), say so in the summary and keep confidence at 0.3 or lower. Do not call it clean. [S2]
+- If the capture is invalid (black, incomplete, wrong window, not comparable), say so in the summary and log `"valid": false` with no defect call. Do not call it clean, and do not encode "invalid" as a low confidence: confidence is about your call, not the capture. Can't tell from a valid capture: `"defect": null`. [S2]
 - Realism is an integer 1-5 for the frame: 5 indistinguishable from a real photo or footage; 4 top film or AAA CG, flaws only on a close look; 3 good modern game; 2 dated or plainly CG; 1 prototype, blockout or broken. [S3]
 - Do not fill a quota. A judge told to list 4-6 defects invented them on clean frames. Report what you can see; an empty list is fine. [S4]
 
@@ -146,6 +146,12 @@ Not defects [T4]
 | HUD flagged as a ui defect | HUD present is not a bug (30 of 37 ui boxes in one set) [F19] | see section 5 |
 | Tuned effect shows no change | effect never drawn or knob dead [F20] | prove it is drawn first |
 | Duplicate fog, sun or sky light | lighting actors from several loaded levels fight [F21] | dump actors; switch off level lights |
+| Blocks, colour fringes or banding | JPEG / H.264 compression or an 8-bit capture, not the renderer [F22] | judge the lossless PNG or raw frame; banding only if it shows there too |
+| Soft image, unreadable small text, shimmer | a downscaled preview (MCP tools and agent harnesses shrink frames) [F23] | open the full-resolution file, crop, then judge sharpness, text and aliasing |
+| Gizmos, wireframes, stat or debug text | editor or debug overlay, not the game [F24] | a defect only if it ships in a player build |
+| Text ends in "..." | truncation by design in a fixed-width field [F25] | a bug only if the full text is needed or other languages overflow the box |
+| Whole frame washed out or too dark | linear/sRGB mix-up in the capture or readback, not the scene [F26] | compare with an in-game screenshot of the same frame |
+| Stylised art scored low on realism | realism is "how real", not quality [F27] | judge stylised work against its art direction; say so in the summary |
 
 ## 8. Engine notes
 Unreal
@@ -174,7 +180,7 @@ After each verdict, log it with `gv record` (SKILL.md has the call). When the ta
 ```json
 {"summary": "Right wall: contact shadows missing, props float (a). B shows grounded shadows.",
  "defect": true, "realism": 3, "winner": "b", "confidence": 0.8,
- "boxes": [{"image": 0, "xyxy": [412, 96, 640, 210], "category": "shadow", "severity": 2,
+ "boxes": [{"image": 0, "xyxy": [0.32, 0.09, 0.50, 0.19], "category": "shadow", "severity": 2,
             "note": "no contact shadow under crates; B shows dark contact lines"}]}
 ```
 - summary: up to 3 sentences. Lead with the decisive evidence. Name capture caveats and, in an A/B task, which image the realism score is for. [O1]
@@ -182,5 +188,5 @@ After each verdict, log it with `gv record` (SKILL.md has the call). When the ta
 - realism: integer 1-5, scale in section 6. [S3]
 - winner: "a", "b" or "tie". Use "tie" when you cannot point at a difference. For a single image follow SKILL.md. [O2]
 - confidence: 0-1, section 6. [S2]
-- boxes, most important first. image: 0-based index in the order given (A is 0, B is 1). xyxy: [x1, y1, x2, y2], origin top-left, x right, y down, in pixels of the image as shown, or four fractions 0-1 of width and height. Never mix, never use 0-1000. Crop each box and look before you send it. [S5]
+- boxes, most important first. image: 0-based index in the order given (A is 0, B is 1). xyxy: [x1, y1, x2, y2] as four fractions 0-1 of width and height, origin top-left, x right, y down. Pixel numbers break when the image you saw was downscaled; never use 0-1000. Crop each box and look before you send it. [S5]
 - category: one of the 12 ids. severity: 1-3. note: up to 20 words, what you see there; in a pair, what the other image shows instead. [O1][A12]

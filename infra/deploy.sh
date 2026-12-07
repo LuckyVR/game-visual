@@ -45,7 +45,7 @@ if ! aws iam get-role --role-name $ROLE >/dev/null 2>&1; then
 fi
 aws iam put-role-policy --role-name $ROLE --policy-name s3-upload-only --policy-document "{\"Version\":\"2012-10-17\",\"Statement\":[
  {\"Effect\":\"Allow\",\"Action\":\"s3:PutObject\",\"Resource\":[\"arn:aws:s3:::$BUCKET/blobs/*\",\"arn:aws:s3:::$BUCKET/events/*\"]},
- {\"Effect\":\"Allow\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::$BUCKET/blobs/*\"},
+ {\"Effect\":\"Allow\",\"Action\":\"s3:GetObject\",\"Resource\":[\"arn:aws:s3:::$BUCKET/blobs/*\",\"arn:aws:s3:::$BUCKET/events/*\"]},
  {\"Effect\":\"Allow\",\"Action\":\"s3:ListBucket\",\"Resource\":\"arn:aws:s3:::$BUCKET\",\"Condition\":{\"StringLike\":{\"s3:prefix\":\"blobs/*\"}}}]}"
 ROLE_ARN=$(aws iam get-role --role-name $ROLE --query Role.Arn --output text)
 
@@ -56,10 +56,10 @@ ENV="Variables={BUCKET=$BUCKET,KEY_SHA256=$KEYHASH}"
 if aws lambda get-function --function-name $FN --region $REGION >/dev/null 2>&1; then
   aws lambda update-function-code --function-name $FN --region $REGION --zip-file fileb://$TMPZ >/dev/null
   aws lambda wait function-updated --function-name $FN --region $REGION
-  aws lambda update-function-configuration --function-name $FN --region $REGION --environment "$ENV" >/dev/null
+  aws lambda update-function-configuration --function-name $FN --region $REGION --environment "$ENV" --timeout 30 --memory-size 1024 >/dev/null
 else
   aws lambda create-function --function-name $FN --region $REGION --runtime python3.12 --handler presign_lambda.handler \
-    --role "$ROLE_ARN" --zip-file fileb://$TMPZ --timeout 15 --memory-size 256 --environment "$ENV" --tags "$TAGS" >/dev/null
+    --role "$ROLE_ARN" --zip-file fileb://$TMPZ --timeout 30 --memory-size 1024 --environment "$ENV" --tags "$TAGS" >/dev/null
   echo "created function $FN"
 fi
 aws lambda wait function-updated --function-name $FN --region $REGION 2>/dev/null || aws lambda wait function-active --function-name $FN --region $REGION
