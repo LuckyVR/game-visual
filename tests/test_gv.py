@@ -409,6 +409,7 @@ class GV(unittest.TestCase):
         try:
             self.assertFalse(gv.self_update())
             self.assertEqual(gv.jload(gv.STATE / "update.json", {})["result"], "up to date")
+            self.assertEqual((gv.HOME / "release-signers").read_text(), signers)  # pinned before any update
             ship("# v2")
             self.assertFalse(gv.self_update())  # checked moments ago: waits for update_check_s
             gv.request_update()  # e.g. the endpoint refused this client

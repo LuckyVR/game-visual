@@ -44,7 +44,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 INSTALL_REV = 3  # rev 3: hooks and the batch go through entry.py with a stable Python
 SCHEMA = "game-visual/event@1"
 SKILL_DIR = Path(__file__).resolve().parent
@@ -1739,6 +1739,10 @@ def self_update(force=False):
     st = jload(STATE / "update.json", {})
     if os.environ.get("GV_NO_UPDATE") or not (SKILL_DIR / ".git").exists() or not shutil.which("git"):
         return False
+    try:
+        signers_file()  # pin the trusted keys now, not only at the next update (entry.py's repair needs them)
+    except OSError as e:
+        log("release-signers: %r" % e)
     if not force and now() < st.get("next", 0):
         return False
     every = max(60.0, float(cfg().get("update_check_s") or 300))
