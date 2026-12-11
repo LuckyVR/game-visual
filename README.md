@@ -48,7 +48,8 @@ when its agent docs name a game engine several times, or when it has a `.game-vi
 |---|---|
 | images | screenshots/renders the agent viewed (the original file when unchanged since the view, else the copy in the log); 64 px+, 8 KB+, at most 30 MB; deduplicated by SHA-256 |
 | agent text | the agent's text and its reasoning (thinking) text after each image (<= 1,500 chars each, 8,000 per event) and the user prompt (<= 2,000 chars) |
-| verdicts | `gv.py record` judgements: task, summary, defect, realism, winner, confidence, boxes with category/severity |
+| verdicts | `gv.py record` judgements: task, summary, defect, realism, winner, confidence, boxes with category/severity/subtype |
+| method (1.4.0) | how a verdict was made: pipeline, level, role, protocol, blind/final, every judge model of the combination, the visual critic's version, options (topk, hud, mask, ref ...) and its top boxes, run/timing/cost |
 | agent | tool (claude-code, codex, ...), version, model, models used in the turn, effort level, session id, subagent flag, token usage |
 | project | slug, folder name, repo URL (no credentials), branch, commit at view time, engine and version, how it was detected |
 | worker | OS user name, host name, git user.name, GitHub login (gh), optional label (`GV_WORKER`) |
@@ -104,7 +105,7 @@ agent session logs (~/.claude*/projects, ~/.codex/sessions)      gv.py record (s
 
 ```
 gv.py install [--no-schedule]   gv.py uninstall [--purge]   gv.py status
-gv.py record --image F --task defect|realism|pair|compare|fix|other --json '<verdict>' [--model --effort --by human]
+gv.py record --image F --task defect|realism|pair|compare|fix|other --json '<verdict>' [--method '<json>'] [--model --effort --by human]
 gv.py run                       gv.py harvest --dry-run [--days N]   gv.py selftest
 ```
 

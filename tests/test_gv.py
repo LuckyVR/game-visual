@@ -241,6 +241,45 @@ class GV(unittest.TestCase):
                 context=None, project_dir=str(self.notgame), project=None, force=False))
         self.assertIn("not a game project", out.getvalue())
 
+    def test_2b_record_method(self):
+        m = {"pipeline": "visual-critic-skill/abc", "level": "best", "role": "recheck", "protocol": "blind-crop-overlay-v1",
+             "blind": True, "final": "yes", "judges": [{"model": "claude-sonnet-5-5", "effort": "high", "role": "judge"}, "claude-opus-5-5"],
+             "critic": {"used": True, "version": "p5c-critic 1.6.0", "options": {"topk": 5, "hud": "demote", "api_key": "vck_secret123"},
+                        "shown_to_judge": False, "frame_score": "0.63",
+                        "candidates": [{"xyxy": [0.1, 0.2, 0.3, 0.4], "score": 0.6, "category": "shadow", "hud": False, "dup_of": None, "hit": True},
+                                       {"xyxy": [1, 2, "x", 4], "score": "n/a"}]},
+             "run": {"id": "r1", "item": "f001"}, "timing": {"judge_s": 21.5}, "custom": "kept", "final_bad": 1}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            gv.cmd_record(gv.main.__globals__["argparse"].Namespace(
+                json=json.dumps({"summary": "s", "defect": True, "boxes": [{"xyxy": [0.1, 0.1, 0.2, 0.2], "category": "shadow",
+                                                                             "severity": 2, "subtype": "Shadow No-Caster"}]}),
+                method=json.dumps(m), image=[str(self.shot)], task="defect", by="agent", model="claude-opus-5-5", effort=None,
+                agent="claude-code", session=None, context=None, project_dir=str(self.game), project=None, force=False))
+        evs = [json.loads(p.read_text()) for p in gv.QEVT.glob("*.json")]
+        ev = [e for e in evs if e["kind"] == "record" and e.get("method")][0]
+        me = ev["method"]
+        self.assertEqual(me["level"], "best")
+        self.assertIs(me["final"], True)
+        self.assertEqual(me["judges"][1], {"model": "claude-opus-5-5"})
+        self.assertEqual(me["critic"]["frame_score"], 0.63)
+        self.assertEqual(me["critic"]["options"]["api_key"], "[redacted]")
+        self.assertIs(me["critic"]["shown_to_judge"], False)
+        self.assertEqual(me["critic"]["candidates"][0]["xyxy"], [0.1, 0.2, 0.3, 0.4])
+        self.assertIs(me["critic"]["candidates"][0]["hit"], True)
+        self.assertNotIn("xyxy", me["critic"]["candidates"][1])
+        self.assertEqual(me["extra"]["custom"], "kept")
+        self.assertEqual(ev["verdict"]["boxes"][0]["subtype"], "shadow_no_caster")
+        self.assertNotIn("method", ev["verdict"].get("extra", {}))
+        self.assertNotIn("note:", out.getvalue())
+        # a method inside --json works too; a bad one is dropped with a note
+        out = io.StringIO()
+        with redirect_stdout(out):
+            gv.cmd_record(gv.main.__globals__["argparse"].Namespace(
+                json=json.dumps({"summary": "t", "method": "not an object"}), method=None, image=[], task="defect", by="agent",
+                model=None, effort=None, agent=None, session=None, context=None, project_dir=str(self.game), project=None, force=False))
+        self.assertIn("method must be a JSON object", out.getvalue())
+
     def test_3_hook(self):
         def call(payload):
             out = io.StringIO()

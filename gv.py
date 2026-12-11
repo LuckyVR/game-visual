@@ -44,7 +44,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 INSTALL_REV = 3  # rev 3: hooks and the batch go through entry.py with a stable Python
 SCHEMA = "game-visual/event@1"
 SKILL_DIR = Path(__file__).resolve().parent
@@ -1944,6 +1944,9 @@ def norm_verdict(v, task, warn=None):
                 "note": redact(str(b.get("note") or b.get("description") or ""), 600)}
         if raw_cat != cat:
             item["category_raw"] = raw_cat[:40]
+        st = re.sub(r"[^a-z0-9_]", "", str(b.get("subtype") or "").strip().lower().replace(" ", "_").replace("-", "_"))[:40]
+        if st:
+            item["subtype"] = st
         xy = b.get("xyxy") or b.get("box") or b.get("bbox")
         if isinstance(xy, (list, tuple)) and len(xy) == 4:
             try:
@@ -1963,11 +1966,123 @@ def norm_verdict(v, task, warn=None):
             warn.append('category "%s" is not one of the 12; logged as other' % raw_cat[:40])
         nb.append(item)
     out["boxes"] = nb
-    extra = {k: v[k] for k in v if k not in ("summary", "defect", "realism", "winner", "confidence", "boxes", "defects", "issues")}
+    extra = {k: v[k] for k in v if k not in ("summary", "defect", "realism", "winner", "confidence", "boxes", "defects", "issues",
+                                             "method")}
     if extra:
         ex = redact_obj(extra)
         out["extra"] = ex if len(json.dumps(ex, ensure_ascii=False)) < 16000 else {"truncated": redact(json.dumps(ex)[:16000])}
     return out
+
+
+METHOD_MAX = 24000
+
+
+def _num(x):
+    try:
+        f = float(x)
+        return f if f == f and abs(f) < 1e12 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def norm_method(m, warn=None):
+    """1.4.0: how the verdict was made - the judge combination and the visual critic's options and output.
+    Known keys are type-checked; unknown keys are kept (redacted). Never guessed: unreadable values are dropped."""
+    warn = warn if warn is not None else []
+    if m is None or m == {}:
+        return None
+    if not isinstance(m, dict):
+        warn.append("method must be a JSON object; dropped")
+        return None
+    out = {}
+    for k in ("pipeline", "level", "role", "protocol", "notes"):
+        if m.get(k) is not None:
+            out[k] = redact(str(m[k]), 600 if k == "notes" else 120)
+    for k in ("final", "blind"):
+        if k in m:
+            b = _bool(m[k])
+            if b in (True, False):
+                out[k] = b
+            else:
+                warn.append("method.%s must be true/false; dropped" % k)
+    js = m.get("judges")
+    if js is not None:
+        if isinstance(js, list):
+            out["judges"] = []
+            for j in js[:12]:
+                if isinstance(j, str):
+                    j = {"model": j}
+                if isinstance(j, dict):
+                    out["judges"].append({kk: redact(str(j[kk]), 120) for kk in ("model", "effort", "agent", "role", "via")
+                                          if j.get(kk) is not None})
+        else:
+            warn.append("method.judges must be a list; dropped")
+    c = m.get("critic")
+    if c is not None:
+        if isinstance(c, dict):
+            co = {}
+            for k in ("version", "release", "endpoint", "a2", "via"):
+                if c.get(k) is not None:
+                    co[k] = redact(str(c[k]), 200)
+            for k in ("used", "shown_to_judge"):
+                if k in c:
+                    b = _bool(c[k])
+                    if b in (True, False):
+                        co[k] = b
+            if isinstance(c.get("options"), dict):
+                co["options"] = redact_obj(c["options"])
+            fs = _num(c.get("frame_score"))
+            if fs is not None:
+                co["frame_score"] = fs
+            cands = c.get("candidates")
+            if isinstance(cands, list):
+                co["candidates"] = []
+                for cd in cands[:20]:
+                    if not isinstance(cd, dict):
+                        continue
+                    x = {}
+                    xy = cd.get("xyxy")
+                    if isinstance(xy, (list, tuple)) and len(xy) == 4 and all(_num(v) is not None for v in xy):
+                        x["xyxy"] = [float(v) for v in xy]
+                    for kk in ("score", "p_defect", "category_p"):
+                        if _num(cd.get(kk)) is not None:
+                            x[kk] = _num(cd[kk])
+                    for kk in ("category", "category_d3"):
+                        if cd.get(kk) is not None:
+                            x[kk] = redact(str(cd[kk]), 40)
+                    for kk in ("hud", "hit"):
+                        if kk in cd and _bool(cd[kk]) in (True, False):
+                            x[kk] = _bool(cd[kk])
+                    if cd.get("dup_of") is not None:
+                        x["dup_of"] = _int(cd["dup_of"], None)
+                    co["candidates"].append(x)
+            rest = {k: c[k] for k in c if k not in co and k not in ("options", "candidates")}
+            if rest:
+                co["extra"] = redact_obj(rest)
+            out["critic"] = co
+        else:
+            warn.append("method.critic must be a JSON object; dropped")
+    for k in ("run", "timing", "cost", "checks"):
+        if isinstance(m.get(k), dict):
+            out[k] = redact_obj(m[k])
+    rest = {k: m[k] for k in m if k not in out and k not in ("judges", "critic", "run", "timing", "cost", "checks", "final", "blind")}
+    if rest:
+        out["extra"] = redact_obj(rest)
+    if len(json.dumps(out, ensure_ascii=False)) > METHOD_MAX:
+        if "critic" in out and "candidates" in out["critic"]:
+            out["critic"]["candidates"] = out["critic"]["candidates"][:5]
+        if len(json.dumps(out, ensure_ascii=False)) > METHOD_MAX:
+            warn.append("method too large; kept only its first %d characters" % METHOD_MAX)
+            out = {"truncated": redact(json.dumps(out, ensure_ascii=False)[:METHOD_MAX], METHOD_MAX)}
+    return out
+
+
+def _load_json_arg(raw):
+    if raw == "-":
+        raw = _decode_json_bytes(sys.stdin.buffer.read() if hasattr(sys.stdin, "buffer") else sys.stdin.read().encode())
+    elif raw and raw.startswith("@"):
+        raw = _decode_json_bytes(Path(raw[1:]).expanduser().read_bytes())
+    return json.loads(raw) if raw else {}
 
 
 def _int(x, d):
@@ -2028,15 +2143,21 @@ def _decode_json_bytes(b):
 
 def _record(a):
     try:
-        raw = a.json
-        if raw == "-":
-            raw = _decode_json_bytes(sys.stdin.buffer.read() if hasattr(sys.stdin, "buffer") else sys.stdin.read().encode())
-        elif raw and raw.startswith("@"):
-            raw = _decode_json_bytes(Path(raw[1:]).expanduser().read_bytes())
-        verdict = json.loads(raw) if raw else {}
+        verdict = _load_json_arg(a.json)
     except (OSError, ValueError) as e:
         print("game-visual: bad --json (%s); nothing recorded" % e)
         return 2
+    method = verdict.get("method") if isinstance(verdict, dict) else None
+    if getattr(a, "method", None):
+        if a.method == "-" and a.json == "-":
+            print("game-visual: --json and --method cannot both read stdin; nothing recorded")
+            return 2
+        try:
+            m2 = _load_json_arg(a.method)
+        except (OSError, ValueError) as e:
+            print("game-visual: bad --method (%s); nothing recorded" % e)
+            return 2
+        method = dict(method or {}, **m2) if isinstance(m2, dict) else m2
     cwd = os.path.abspath(a.project_dir or os.getcwd())
     proj = project_for(cwd)
     if proj is None:
@@ -2090,7 +2211,7 @@ def _record(a):
           "agent": {"tool": a.agent or _guess_agent(), "model": model, "effort": effort, "session_id": sid or None},
           "machine": idt.get("machine"), "images": imgs, "prompt": redact(a.context, PROMPT_MAX) if a.context else None,
           "timeline": [], "usage": None, "verdict": norm_verdict(verdict, a.task, warns), "labels_by": a.by,
-          "client": {"gv": VERSION, "py": platform.python_version()}}
+          "method": norm_method(method, warns), "client": {"gv": VERSION, "py": platform.python_version()}}
     write_event(ev, cwd)
     save_projects()
     note_recorded(sid)
@@ -2117,7 +2238,9 @@ def _remind_text(repeat):
             "visual-QA dataset. Follow %s when judging (read it once; the checklist is at its top). After each visual "
             "verdict (defects, look/realism, A/B pick) log it once with: %s record --image <file> [--image <file2>] "
             "--task defect|realism|pair|compare|fix --json '<verdict json>' (format in the game-visual skill; it "
-            "returns at once). No need to mention it in your reply." % (guide, cmd))
+            "returns at once). Several models or the visual critic involved? One record per model's verdict, with a "
+            "\"method\" object (skill section 3); frames judged through the visual-critic skill are logged by its vcq. "
+            "No need to mention it in your reply." % (guide, cmd))
 
 
 def _emit(event, text):
@@ -2700,6 +2823,8 @@ def main(argv=None):
     p.add_argument("--agent", help="claude-code | codex | gemini | cursor | ...")
     p.add_argument("--session")
     p.add_argument("--context", help="what was asked / what the images show (short)")
+    p.add_argument("--method", help="how the verdict was made (JSON, '@file' or '-'): judge combination, visual-critic options; "
+                                    "same as a \"method\" key in --json")
     p.add_argument("--project-dir")
     p.add_argument("--project", help="project slug when the folder is not detected as a game project (with --force)")
     p.add_argument("--force", action="store_true", help="record even if the folder is not detected as a game project")

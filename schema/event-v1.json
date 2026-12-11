@@ -54,9 +54,28 @@
         "norm": {"type": "boolean", "description": "true when all four values are 0-1 fractions"},
         "category": {"enum": ["texture", "lighting", "shadow", "material", "geometry", "clipping_floating", "scale",
                               "aliasing_noise", "rendering_bug", "ui", "post_lens", "other"]},
-        "category_raw": {"type": "string"}, "severity": {"type": "integer", "minimum": 1, "maximum": 3}, "note": {"type": "string"}}}},
+        "category_raw": {"type": "string"}, "severity": {"type": "integer", "minimum": 1, "maximum": 3}, "note": {"type": "string"},
+        "subtype": {"type": "string", "description": "1.4.0, optional: shadow_no_caster, floating_fp, hud_layout, ghost_geometry, thin_line, sky_mark, dark_clip_stretch, fullframe_post, ..."}}}},
       "extra": {"type": "object"}}},
     "labels_by": {"type": ["string", "null"], "description": "agent | human (record), null for harvested views"},
+    "method": {"type": ["object", "null"], "description": "1.4.0 (record): how the verdict was made. One event = one model's verdict (agent.model); the combination is in judges/role/final. Absent on older clients and views.", "properties": {
+      "pipeline": {"type": "string", "description": "e.g. visual-critic-skill/<version>, manual, openrouter-sweep"},
+      "level": {"type": "string", "description": "quick | standard | best | reference | custom"},
+      "role": {"type": "string", "description": "judge | recheck | self | reference"},
+      "protocol": {"type": "string", "description": "e.g. blind-crop-overlay-v1, quadrant-oneshot-v1, freeform"},
+      "blind": {"type": "boolean", "description": "the judge saw no other model's or the critic's output"},
+      "final": {"type": "boolean", "description": "the pipeline used this verdict as the frame's final verdict"},
+      "judges": {"type": "array", "items": {"type": "object", "properties": {"model": {"type": "string"}, "effort": {"type": "string"}, "agent": {"type": "string"}, "role": {"type": "string"}, "via": {"type": "string"}}}},
+      "critic": {"type": "object", "description": "the LuckyVR visual critic, when used", "properties": {
+        "used": {"type": "boolean"}, "version": {"type": "string"}, "release": {"type": "string"}, "endpoint": {"type": "string"}, "a2": {"type": "string"},
+        "via": {"type": "string", "description": "api | local | cpu"}, "options": {"type": "object", "description": "topk, dedup, hud, mask, heads, a2, ref, same_camera, ..."},
+        "shown_to_judge": {"type": "boolean"}, "frame_score": {"type": "number"},
+        "candidates": {"type": "array", "items": {"type": "object", "properties": {"xyxy": {"type": "array", "items": {"type": "number"}, "description": "0-1 fractions"},
+          "score": {"type": "number"}, "p_defect": {"type": "number"}, "category": {"type": "string"}, "category_p": {"type": "number"}, "category_d3": {"type": "string"},
+          "hud": {"type": "boolean"}, "dup_of": {"type": ["integer", "null"]}, "hit": {"type": "boolean", "description": "lands on one of this verdict's boxes (centre inside or IoU >= 0.3)"}}}},
+        "extra": {"type": "object"}}},
+      "run": {"type": "object"}, "timing": {"type": "object", "description": "judge_s, critic_ms, ..."}, "cost": {"type": "object"},
+      "checks": {"type": "object", "description": "protocol evidence, e.g. crops and overlays the judge made before answering"}, "extra": {"type": "object"}}},
     "client": {"type": "object", "properties": {"gv": {"type": "string"}, "py": {"type": "string"}}}
   }
 }

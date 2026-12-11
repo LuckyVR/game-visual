@@ -6,6 +6,8 @@ description: LuckyVR team visual-QA skill. Use whenever you look at or judge gam
 # game-visual
 
 Two jobs: judge game visuals the way our lanes learned to, and log every verdict for the team visual-QA model.
+For a full frame review with the team's visual critic and your own Claude as the judge, use the `visual-critic` skill
+(`LuckyVR/visual-critic-skill`); it logs its verdicts here by itself.
 Screenshots you view in game projects are already collected automatically (no tokens, background, low priority).
 
 ## 1. Judge with the method
@@ -38,6 +40,33 @@ JSON
 - Categories (exactly these): texture, lighting, shadow, material, geometry, clipping_floating, scale, aliasing_noise, rendering_bug, ui, post_lens, other. A pipeline failure (missing, stretched, z-fighting, black, grey default material) is rendering_bug.
 - Add `--model <id> --effort <level>` when you know them (Claude Code fills them in by itself). `--by human` when you log a person's verdict. `--context "<what was asked>"` helps.
 - `record` prints one line; a `note:` line means a field was dropped (fix it next time). No need to mention the logging in your reply unless asked; do not wait for uploads; ignore "not a game project".
+
+## 3. Several models, other models, the visual critic: one record per verdict, plus `method`
+- **One record per model's verdict.** Sonnet judged a frame and Opus or Fable re-checked it? Log both, each with its own
+  `--model` / `--effort`. A non-Claude model did the visual check (Codex / GPT, Gemini, an OpenRouter model, a local VLM)?
+  Log its verdict the same way with `--agent <tool> --model <its id> --effort <its setting>`; never log another model's
+  verdict under your own model.
+- **Say how the verdict was made** with a `"method"` object in the JSON (or `--method '<json>'`). Every key is optional:
+  `pipeline` (e.g. `visual-critic-skill/<version>`, `manual`), `level` (quick | standard | best | custom), `role` (judge |
+  recheck | self | reference), `protocol` (e.g. `blind-crop-overlay-v1`, `quadrant-oneshot-v1`, `freeform`), `blind` (true
+  when the judge saw no other model's or the critic's output), `final` (true when this verdict was the one used),
+  `judges` (every model of the combination: `[{"model", "effort", "agent", "role"}]`), and `critic` when the LuckyVR
+  visual critic was used: `used`, `version`, `via` (api | local | cpu), `options` (topk, dedup, hud, mask, ref, ...),
+  `shown_to_judge`, `frame_score`, `candidates` (its top boxes: `xyxy` fractions, `score`, `category`, `hud`, `hit`).
+  Also `run`, `timing` (e.g. `judge_s`), `cost` and `checks` (e.g. crops / overlays made) when known.
+- Frames judged through the **visual-critic skill** (`vcq`) are logged by `vcq` itself with all of this filled in; do not
+  log them a second time.
+```bash
+python3 ~/.agents/skills/game-visual/gv.py record --task defect --image shots/a.png --model claude-opus-5-5 --json - <<'JSON'
+{"summary": "Shop window interior texture smeared.", "defect": true, "confidence": 0.7,
+ "boxes": [{"xyxy": [0.62, 0.30, 0.78, 0.55], "category": "texture", "severity": 2, "note": "stretched interior image"}],
+ "method": {"pipeline": "manual", "level": "custom", "role": "recheck", "protocol": "freeform", "blind": true, "final": true,
+            "judges": [{"model": "claude-sonnet-5-5", "effort": "high", "role": "judge"}, {"model": "claude-opus-5-5", "role": "recheck"}],
+            "critic": {"used": true, "version": "p5c-critic 1.6.0", "via": "api", "options": {"topk": 5, "hud": "demote"},
+                       "shown_to_judge": false, "frame_score": 0.63}}}
+JSON
+```
+- Boxes may carry a `subtype` (e.g. `shadow_no_caster`, `floating_fp`, `hud_layout`, `ghost_geometry`, `thin_line`).
 
 ## Data
 Uploaded data is used only to train the team visual-QA model: people do not browse it, only the model-training agents read it.
