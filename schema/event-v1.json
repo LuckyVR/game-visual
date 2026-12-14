@@ -76,6 +76,30 @@
         "extra": {"type": "object"}}},
       "run": {"type": "object"}, "timing": {"type": "object", "description": "judge_s, critic_ms, ..."}, "cost": {"type": "object"},
       "checks": {"type": "object", "description": "protocol evidence, e.g. crops and overlays the judge made before answering"}, "extra": {"type": "object"}}},
+    "capture": {"type": ["object", "null"], "description": "1.5.0, optional: capture receipts (receipt-v1) of the images: how to capture the same frame again. From each image's <file>.receipt.json sidecar (record and harvested views) or given by hand (record --capture / \"capture\" in --json). Absent on older clients and on images without a receipt.", "properties": {
+      "schema": {"const": "receipt/v1"},
+      "receipts": {"type": "array", "items": {"type": "object", "required": ["image", "receipt"], "properties": {
+        "image": {"type": "integer", "description": "index into images (order)"},
+        "from": {"enum": ["sidecar", "record"], "description": "sidecar file next to the image, or given by hand to record"},
+        "file": {"type": "string", "description": "sidecar file name"},
+        "receipt": {"$ref": "#/$defs/receipt"}}}}}},
     "client": {"type": "object", "properties": {"gv": {"type": "string"}, "py": {"type": "string"}}}
+  },
+  "$defs": {
+    "vec3": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+    "pose": {"type": "object", "properties": {
+      "position": {"$ref": "#/$defs/vec3"}, "rotation": {"type": "object", "properties": {"pitch": {"type": "number"}, "yaw": {"type": "number"}, "roll": {"type": "number"}}},
+      "quaternion": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}, "fov": {"type": "number"},
+      "fov_axis": {"enum": ["vertical", "horizontal"]}, "coords": {"enum": ["unity", "unreal", "three", "godot", "blender", "other"]}, "units": {"enum": ["m", "cm"]}}},
+    "receipt": {"type": "object", "description": "receipt-v1 as stored (normalised, redacted; home folders as ~). project and capture_time are required in the file; a stored receipt keeps what was readable.", "properties": {
+      "schema": {"type": "string"}, "project": {"type": "string"}, "capture_time": {"type": "string", "description": "UTC ISO 8601"},
+      "image": {"type": "object", "properties": {"file": {"type": "string"}, "sha256": {"type": "string"}, "w": {"type": "integer"}, "h": {"type": "integer"}}},
+      "sha256_match": {"type": "boolean", "description": "the receipt's image.sha256 equals this event's image (false = stale receipt)"},
+      "repo": {"type": "string"}, "commit": {"type": "string"}, "branch": {"type": "string"}, "dirty": {"type": "boolean"}, "build_tag": {"type": "string"},
+      "engine": {"type": "string"}, "engine_version": {"type": "string"}, "map": {"type": "string"}, "area": {"type": "string"}, "shot_id": {"type": "string"},
+      "camera": {"$ref": "#/$defs/pose"}, "player": {"$ref": "#/$defs/pose"}, "seed": {"type": ["integer", "string"]}, "quality": {"type": "string"},
+      "resolution": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}, "host": {"type": "string"}, "gpu": {"type": "string"},
+      "os": {"type": "string"}, "run_command": {"type": "string"}, "tool": {"type": "string"}, "frame": {"type": "integer"}, "time_s": {"type": "number"},
+      "notes": {"type": "string"}, "extra": {"type": "object"}}}
   }
 }

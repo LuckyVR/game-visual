@@ -44,7 +44,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 INSTALL_REV = 3  # rev 3: hooks and the batch go through entry.py with a stable Python
 SCHEMA = "game-visual/event@1"
 SKILL_DIR = Path(__file__).resolve().parent
@@ -688,7 +688,7 @@ def t_new(st=None):
     st = st or {}
     return {"key": st.get("key"), "prompt": st.get("prompt"), "chunk": st.get("chunk", 0), "images": [], "tl": [],
             "tt": 0, "t0": None, "t1": None, "proj": None, "cwd": None, "agent": dict(st.get("agent") or {}),
-            "models": [], "usage": {}}
+            "models": [], "usage": {}, "capture": []}
 
 
 class Harvester:
@@ -724,6 +724,15 @@ class Harvester:
         if not im:
             return
         im.update({"label": home_tilde(redact(label or "", 300)), "order": len(T["images"]), "from": frm, "src": origin})
+        if origin == "file" and label:  # 1.5.0: the capture receipt next to the file the agent viewed
+            fp = Path(label)
+            if not fp.is_absolute() and cwd:
+                fp = Path(cwd) / fp
+            rp = receipt_for(fp)
+            if rp is not None and not denied(str(rp)):
+                nr = load_receipt_file(rp, None, im["sha256"])
+                if nr:
+                    T["capture"].append({"image": len(T["images"]), "from": "sidecar", "file": rp.name, "receipt": nr})
         if not T["images"]:
             T["t0"] = ts
             T["proj"], T["cwd"] = proj, cwd
@@ -777,7 +786,8 @@ class Harvester:
                 "source": {"log": src["kind"], "file": src["name"], "turn_key": T.get("key"), "chunk": T.get("chunk", 0)},
                 "project": proj, "worker": idt.get("worker"), "agent": ag, "machine": idt.get("machine"),
                 "images": T["images"], "prompt": T.get("prompt"), "timeline": T["tl"], "usage": T.get("usage") or None,
-                "verdict": None, "labels_by": None, "client": {"gv": VERSION, "py": platform.python_version()}}
+                "verdict": None, "labels_by": None, "client": {"gv": VERSION, "py": platform.python_version()},
+                **({"capture": {"schema": RECEIPT_SCHEMA, "receipts": list(T["capture"])}} if T.get("capture") else {})}
 
     # -- files
     def scan(self, kind, files, cursors, deadline):
@@ -1967,7 +1977,7 @@ def norm_verdict(v, task, warn=None):
         nb.append(item)
     out["boxes"] = nb
     extra = {k: v[k] for k in v if k not in ("summary", "defect", "realism", "winner", "confidence", "boxes", "defects", "issues",
-                                             "method")}
+                                             "method", "capture")}
     if extra:
         ex = redact_obj(extra)
         out["extra"] = ex if len(json.dumps(ex, ensure_ascii=False)) < 16000 else {"truncated": redact(json.dumps(ex)[:16000])}
@@ -2077,6 +2087,184 @@ def norm_method(m, warn=None):
     return out
 
 
+RECEIPT_SCHEMA = "receipt/v1"
+RECEIPT_MAX = 16000  # characters per stored receipt
+RECEIPT_FILE_MAX = 256 * 1024
+RECEIPT_STR = {"schema": 40, "project": 120, "repo": 300, "commit": 64, "branch": 200, "build_tag": 200, "engine": 40,
+               "engine_version": 80, "map": 200, "area": 120, "shot_id": 120, "quality": 80, "host": 80, "gpu": 160, "os": 160,
+               "run_command": 1000, "tool": 160, "notes": 2000}
+POSE_COORDS = ("unity", "unreal", "three", "godot", "blender", "other")
+
+
+def receipt_for(fp):
+    """1.5.0: the capture receipt next to an image: <file name>.receipt.json, else <stem>.receipt.json (receipt-v1)."""
+    fp = Path(fp)
+    for c in (fp.with_name(fp.name + ".receipt.json"), fp.with_name(fp.stem + ".receipt.json")):
+        try:
+            if c.is_file():
+                return c
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def _vec(x, n):
+    if isinstance(x, (list, tuple)) and len(x) == n and all(not isinstance(v, bool) and _num(v) is not None for v in x):
+        return [float(v) for v in x]
+    return None
+
+
+def _pose(p, name, warn):
+    if not isinstance(p, dict):
+        warn.append("receipt %s must be an object; dropped" % name)
+        return None
+    out = {}
+    pos = _vec(p.get("position"), 3)
+    if pos:
+        out["position"] = pos
+    elif p.get("position") is not None:
+        warn.append("receipt %s.position needs 3 numbers; dropped" % name)
+    rot = p.get("rotation")
+    if isinstance(rot, dict):
+        r = {k: _num(rot.get(k)) for k in ("pitch", "yaw", "roll") if _num(rot.get(k)) is not None}
+        if r:
+            out["rotation"] = r
+    elif _vec(rot, 3):  # [pitch, yaw, roll]
+        out["rotation"] = dict(zip(("pitch", "yaw", "roll"), _vec(rot, 3)))
+    q = _vec(p.get("quaternion"), 4)
+    if q:
+        out["quaternion"] = q
+    fov = _num(p.get("fov"))
+    if fov is not None and 0 < fov < 180:
+        out["fov"] = fov
+    for k, ok in (("fov_axis", ("vertical", "horizontal")), ("coords", POSE_COORDS), ("units", ("m", "cm"))):
+        v = p.get(k)
+        if v is not None:
+            v = str(v).strip().lower()
+            if v in ok:
+                out[k] = v
+            else:
+                warn.append("receipt %s.%s must be one of %s; dropped" % (name, k, "/".join(ok)))
+    return out or None
+
+
+def norm_receipt(r, warn=None, sha=None):
+    """1.5.0: a capture receipt (receipt-v1: project, commit, build tag, map, shot id, camera pose, seed, preset, host, GPU,
+    run command, capture time ...). Known keys are type-checked, strings redacted and home folders shown as ~, unknown keys kept
+    under extra. Unreadable values are dropped, never guessed. sha = the image's sha256: sets sha256_match."""
+    warn = warn if warn is not None else []
+    if not isinstance(r, dict):
+        warn.append("capture receipt must be a JSON object; dropped")
+        return None
+    out = {}
+    for k, cap in RECEIPT_STR.items():
+        v = r.get(k)
+        if v is not None and not isinstance(v, (dict, list)):
+            out[k] = home_tilde(redact(str(v), cap))
+    ct = r.get("capture_time")
+    if ct is not None:
+        t = parse_ts(str(ct))
+        if t is not None:
+            out["capture_time"] = iso(t)
+        else:
+            warn.append("receipt capture_time must be UTC ISO 8601; dropped")
+    if not out.get("project") or "capture_time" not in out:
+        warn.append("receipt without project or capture_time (both required by receipt-v1); kept what was readable")
+    if "dirty" in r:
+        b = _bool(r["dirty"])
+        if b in (True, False):
+            out["dirty"] = b
+    sd = r.get("seed")
+    if isinstance(sd, bool) or sd is None:
+        pass
+    elif isinstance(sd, int):
+        out["seed"] = sd
+    else:
+        out["seed"] = redact(str(sd), 80)
+    res = _vec(r.get("resolution"), 2)
+    if res and min(res) >= 1:
+        out["resolution"] = [int(v) for v in res]
+    if r.get("frame") is not None and not isinstance(r["frame"], bool) and _int(r["frame"], None) is not None:
+        out["frame"] = _int(r["frame"], None)
+    if _num(r.get("time_s")) is not None and not isinstance(r.get("time_s"), bool):
+        out["time_s"] = _num(r["time_s"])
+    for k in ("camera", "player"):
+        if r.get(k) is not None:
+            pz = _pose(r[k], k, warn)
+            if pz:
+                out[k] = pz
+    im = r.get("image")
+    if isinstance(im, dict):
+        io_ = {}
+        if im.get("file") is not None:
+            io_["file"] = redact(os.path.basename(str(im["file"]).replace("\\", "/")), 200)
+        h = str(im.get("sha256") or "").strip().lower()
+        if RE_SHA.match(h):
+            io_["sha256"] = h
+        for k in ("w", "h"):
+            if _int(im.get(k), 0) > 0 and not isinstance(im.get(k), bool):
+                io_[k] = _int(im[k], 0)
+        if io_:
+            out["image"] = io_
+    if sha and (out.get("image") or {}).get("sha256"):
+        out["sha256_match"] = out["image"]["sha256"] == sha
+        if not out["sha256_match"]:
+            warn.append("capture receipt's image.sha256 does not match the image (stale receipt?); kept with sha256_match false")
+    known = set(RECEIPT_STR) | {"capture_time", "dirty", "seed", "resolution", "frame", "time_s", "camera", "player", "image",
+                                "extra", "sha256_match"}
+    rest = {k: r[k] for k in r if k not in known}
+    if isinstance(r.get("extra"), dict):
+        rest = dict(r["extra"], **rest) if rest else dict(r["extra"])
+    if rest:
+        out["extra"] = redact_obj(rest)
+    if len(json.dumps(out, ensure_ascii=False)) > RECEIPT_MAX:
+        out.pop("extra", None)
+        if len(json.dumps(out, ensure_ascii=False)) > RECEIPT_MAX:
+            out.pop("notes", None)
+        warn.append("capture receipt over %d characters; dropped its extra / notes" % RECEIPT_MAX)
+    return out
+
+
+def load_receipt_file(path, warn=None, sha=None):
+    """Read and normalise a receipt file; None when it cannot be read (with a note)."""
+    warn = warn if warn is not None else []
+    try:
+        if Path(path).stat().st_size > RECEIPT_FILE_MAX:
+            warn.append("capture receipt %s is over 256 KB; ignored" % Path(path).name)
+            return None
+        return norm_receipt(json.loads(_decode_json_bytes(Path(path).read_bytes())), warn, sha)
+    except (OSError, ValueError) as e:
+        warn.append("capture receipt %s unreadable (%s); ignored" % (Path(path).name, str(e)[:80]))
+        return None
+
+
+def norm_capture(c, n_images, warn=None):
+    """A capture given by hand (--capture or "capture" in --json): one receipt (image 0), a list of receipts (image order),
+    or {"receipts": [{"image": i, "receipt": {...}}]}. -> {index: receipt}"""
+    warn = warn if warn is not None else []
+    out = {}
+    if c is None or c == {}:
+        return out
+    if isinstance(c, dict) and isinstance(c.get("receipts"), list):
+        items = [(_int(x.get("image"), 0), x.get("receipt", x)) if isinstance(x, dict) else (i, x)
+                 for i, x in enumerate(c["receipts"])]
+    elif isinstance(c, list):
+        items = list(enumerate(c))
+    elif isinstance(c, dict):
+        items = [(0, c)]
+    else:
+        warn.append("capture must be a JSON object or list; dropped")
+        return out
+    for i, r in items[:MAX_IMGS_PER_EVENT]:
+        if n_images and not 0 <= i < n_images:
+            warn.append("capture receipt for image %d, but only %d image(s); dropped" % (i, n_images))
+            continue
+        nr = norm_receipt(r, warn)
+        if nr:
+            out[i] = nr
+    return out
+
+
 def _load_json_arg(raw):
     if raw == "-":
         raw = _decode_json_bytes(sys.stdin.buffer.read() if hasattr(sys.stdin, "buffer") else sys.stdin.read().encode())
@@ -2123,6 +2311,23 @@ def _claude_session_model(sid):
     return None, None
 
 
+def build_capture(side, manual, warn=None):
+    """event.capture (1.5.0): {"schema": "receipt/v1", "receipts": [{"image": i, "from": "sidecar"|"record", "file", "receipt"}]}.
+    A receipt given by hand replaces the sidecar of the same image. None when there is none (1.4.0 events stay as they were)."""
+    warn = warn if warn is not None else []
+    out = []
+    for i in sorted(set(side) | set(manual)):
+        if i in manual:
+            if i in side:
+                warn.append("capture for image %d given by hand; the sidecar %s was not used" % (i, side[i].get("_file")))
+            out.append({"image": i, "from": "record", "receipt": manual[i]})
+        else:
+            r = dict(side[i])
+            f = r.pop("_file", None)
+            out.append({"image": i, "from": "sidecar", "file": f, "receipt": r})
+    return {"schema": RECEIPT_SCHEMA, "receipts": out} if out else None
+
+
 def cmd_record(a):
     if disabled():
         print("game-visual: disabled on this machine (gv.py enable turns it back on)")
@@ -2158,6 +2363,16 @@ def _record(a):
             print("game-visual: bad --method (%s); nothing recorded" % e)
             return 2
         method = dict(method or {}, **m2) if isinstance(m2, dict) else m2
+    capture_in = verdict.get("capture") if isinstance(verdict, dict) else None
+    if getattr(a, "capture", None):
+        if a.capture == "-" and "-" in (a.json, getattr(a, "method", None)):
+            print("game-visual: only one of --json, --method and --capture can read stdin; nothing recorded")
+            return 2
+        try:
+            capture_in = _load_json_arg(a.capture)
+        except (OSError, ValueError) as e:
+            print("game-visual: bad --capture (%s); nothing recorded" % e)
+            return 2
     cwd = os.path.abspath(a.project_dir or os.getcwd())
     proj = project_for(cwd)
     if proj is None:
@@ -2170,6 +2385,8 @@ def _record(a):
                 "engine": None, "engine_version": None, "detected_by": "record", "subdir": "", "_root": str(root)}
     blobs = Blobs()
     imgs = []
+    warns = []
+    side = {}  # image index -> receipt from a sidecar file (1.5.0)
     root = Path(proj.get("_root") or cwd)
     for i, p in enumerate(a.image or []):
         fp = Path(p).expanduser()
@@ -2192,6 +2409,11 @@ def _record(a):
         except ValueError:
             label = str(fp)
         im.update({"label": redact(label, 300), "order": len(imgs), "from": "record", "src": "file"})
+        rp = None if getattr(a, "no_receipt", False) else receipt_for(fp)
+        if rp is not None and not denied(str(rp)):
+            nr = load_receipt_file(rp, warns, im["sha256"])
+            if nr:
+                side[len(imgs)] = dict(nr, _file=rp.name)
         imgs.append(im)
     sid = a.session or os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
     model, effort = a.model, a.effort or os.environ.get("CLAUDE_EFFORT")
@@ -2204,7 +2426,7 @@ def _record(a):
         proj_out["commit"] = _cmd(["git", "-C", root_s, "rev-parse", "HEAD"]) or None
     idt = identity()
     t = now()
-    warns = []
+    capture = build_capture(side, norm_capture(capture_in, len(imgs), warns), warns)
     ev = {"schema": SCHEMA, "event_id": str(uuid.uuid4()), "kind": "record", "ts": iso(t), "ts_end": iso(t),
           "collected_at": iso(t), "source": {"log": "record", "cwd_name": Path(cwd).name},
           "project": proj_out, "worker": idt.get("worker"),
@@ -2212,10 +2434,13 @@ def _record(a):
           "machine": idt.get("machine"), "images": imgs, "prompt": redact(a.context, PROMPT_MAX) if a.context else None,
           "timeline": [], "usage": None, "verdict": norm_verdict(verdict, a.task, warns), "labels_by": a.by,
           "method": norm_method(method, warns), "client": {"gv": VERSION, "py": platform.python_version()}}
+    if capture:
+        ev["capture"] = capture
     write_event(ev, cwd)
     save_projects()
     note_recorded(sid)
-    print("game-visual: queued %s (%s, %d image(s)); the background batch uploads it" % (ev["event_id"][:8], a.task, len(imgs)))
+    print("game-visual: queued %s (%s, %d image(s)%s); the background batch uploads it"
+          % (ev["event_id"][:8], a.task, len(imgs), ", %d capture receipt(s)" % len(capture["receipts"]) if capture else ""))
     if warns:
         print("game-visual: note: " + "; ".join(warns[:6]))
     return 0
@@ -2825,6 +3050,9 @@ def main(argv=None):
     p.add_argument("--context", help="what was asked / what the images show (short)")
     p.add_argument("--method", help="how the verdict was made (JSON, '@file' or '-'): judge combination, visual-critic options; "
                                     "same as a \"method\" key in --json")
+    p.add_argument("--capture", help="1.5.0: capture receipt (receipt-v1 JSON, '@file' or '-'): build, map, shot id, camera pose, "
+                                     "seed ...; by default each --image's <file>.receipt.json sidecar is picked up by itself")
+    p.add_argument("--no-receipt", action="store_true", help="do not read <image>.receipt.json sidecars")
     p.add_argument("--project-dir")
     p.add_argument("--project", help="project slug when the folder is not detected as a game project (with --force)")
     p.add_argument("--force", action="store_true", help="record even if the folder is not detected as a game project")

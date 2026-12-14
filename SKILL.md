@@ -39,6 +39,10 @@ JSON
 - A/B: log one record per pair as you judged it, images in the order shown. Judged both side orders? Log each order as its own record. An A/A control: `--task pair` with `"aa_control": true`. Several captures per side: one record per judged pair.
 - Categories (exactly these): texture, lighting, shadow, material, geometry, clipping_floating, scale, aliasing_noise, rendering_bug, ui, post_lens, other. A pipeline failure (missing, stretched, z-fighting, black, grey default material) is rendering_bug.
 - Add `--model <id> --effort <level>` when you know them (Claude Code fills them in by itself). `--by human` when you log a person's verdict. `--context "<what was asked>"` helps.
+- **Capture receipts (1.5.0).** A `<file>.receipt.json` next to an `--image` (receipt-v1: build, map, shot id, camera pose, seed,
+  preset, host, run command, capture time) is stored with the verdict by itself; capture scripts should write one per frame.
+  No sidecar but you know how the frame was made? Add `"capture": {"project": ..., "capture_time": ..., "shot_id": ..., "commit": ...}`
+  to the JSON (or `--capture @receipt.json`); never guess a field. `--no-receipt` skips the sidecar.
 - `record` prints one line; a `note:` line means a field was dropped (fix it next time). No need to mention the logging in your reply unless asked; do not wait for uploads; ignore "not a game project".
 
 ## 3. Several models, other models, the visual critic: one record per verdict, plus `method`

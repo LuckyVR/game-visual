@@ -280,6 +280,117 @@ class GV(unittest.TestCase):
                 model=None, effort=None, agent=None, session=None, context=None, project_dir=str(self.game), project=None, force=False))
         self.assertIn("method must be a JSON object", out.getvalue())
 
+    def ns(self, **kw):
+        d = dict(json="{}", method=None, image=[], task="defect", by="agent", model=None, effort=None, agent=None, session=None,
+                 context=None, project_dir=str(self.game), project=None, force=False)
+        d.update(kw)
+        return gv.main.__globals__["argparse"].Namespace(**d)
+
+    def record_out(self, **kw):
+        before = set(gv.QEVT.glob("*.json"))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            gv.cmd_record(self.ns(**kw))
+        new = [json.loads(p.read_text()) for p in set(gv.QEVT.glob("*.json")) - before]
+        return (new[0] if new else None), out.getvalue()
+
+    def test_2c_record_capture_receipt(self):
+        """1.5.0: the <image>.receipt.json sidecar is stored in event.capture; old callers (no capture args) still work."""
+        import hashlib
+        side = self.shot.with_name(self.shot.name + ".receipt.json")
+        rec = {"schema": "receipt/v1", "project": "my-game", "capture_time": "2026-12-14T05:12:09.418Z",
+               "image": {"file": "a.png", "sha256": hashlib.sha256(self.png1).hexdigest(), "w": 96, "h": 96},
+               "commit": "4be1c0d2a9", "build_tag": "b-0500", "map": "ColdStake", "area": "sp", "shot_id": "sp-03", "seed": 1234,
+               "camera": {"position": [12.4, 1.7, -33], "rotation": {"pitch": 8, "yaw": 145, "roll": 0}, "fov": 60,
+                          "fov_axis": "vertical", "coords": "Unity", "units": "m"},
+               "resolution": [1920, 1080], "host": "r3060", "frame": 5121, "time_s": 85.3,
+               "run_command": "br1-vgate b-0500 --key ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123 --log %s/x.log" % FAKE_HOME,
+               "lap": 2}
+        side.write_text(json.dumps(rec))
+        try:
+            ev, out = self.record_out(json=json.dumps({"summary": "s", "defect": False}), image=[str(self.shot)])
+            self.assertIn("1 capture receipt(s)", out)
+            self.assertNotIn("note:", out)
+            cap = ev["capture"]
+            self.assertEqual(cap["schema"], "receipt/v1")
+            r0 = cap["receipts"][0]
+            self.assertEqual((r0["image"], r0["from"], r0["file"]), (0, "sidecar", "a.png.receipt.json"))
+            r = r0["receipt"]
+            self.assertEqual(r["shot_id"], "sp-03")
+            self.assertIs(r["sha256_match"], True)
+            self.assertEqual(r["camera"]["position"], [12.4, 1.7, -33.0])
+            self.assertEqual(r["camera"]["coords"], "unity")
+            self.assertEqual(r["seed"], 1234)
+            self.assertEqual(r["extra"], {"lap": 2})
+            self.assertNotIn("ghp_", r["run_command"])
+            self.assertNotIn(str(FAKE_HOME), r["run_command"])
+            self.assertNotIn("capture", ev["verdict"].get("extra", {}))
+            # --no-receipt skips it; a receipt by hand (in --json) replaces the sidecar, with a note
+            ev, out = self.record_out(json="{}", image=[str(self.shot)], no_receipt=True)
+            self.assertNotIn("capture", ev)
+            ev, out = self.record_out(json=json.dumps({"summary": "t", "capture": {"project": "my-game", "capture_time": "2026-12-14T06:00:00Z",
+                                                                                   "shot_id": "manual-1"}}), image=[str(self.shot)])
+            self.assertEqual(ev["capture"]["receipts"][0]["receipt"]["shot_id"], "manual-1")
+            self.assertEqual(ev["capture"]["receipts"][0]["from"], "record")
+            self.assertIn("given by hand", out)
+            # --capture with no image (a frame from an MCP tool); bad values dropped with notes, never guessed
+            ev, out = self.record_out(json="{}", capture=json.dumps({"project": "my-game", "capture_time": "yesterday",
+                                                                    "camera": {"position": [1, 2], "coords": "maya"}, "seed": True}))
+            r = ev["capture"]["receipts"][0]["receipt"]
+            self.assertNotIn("capture_time", r)
+            self.assertNotIn("camera", r)
+            self.assertNotIn("seed", r)
+            self.assertIn("capture_time must be UTC", out)
+            # a stale receipt (another image's sha256) is kept, marked
+            side.write_text(json.dumps(dict(rec, image={"file": "a.png", "sha256": "0" * 64})))
+            ev, out = self.record_out(json="{}", image=[str(self.shot)])
+            self.assertIs(ev["capture"]["receipts"][0]["receipt"]["sha256_match"], False)
+            self.assertIn("does not match", out)
+            # <stem>.receipt.json is accepted too; an unreadable one is ignored with a note
+            side.unlink()
+            stem = self.shot.with_name("a.receipt.json")
+            stem.write_text("{not json")
+            ev, out = self.record_out(json="{}", image=[str(self.shot)])
+            self.assertNotIn("capture", ev)
+            self.assertIn("unreadable", out)
+            stem.unlink()
+        finally:
+            for f in (side, self.shot.with_name("a.receipt.json")):
+                if f.exists():
+                    f.unlink()
+
+    def test_2d_schema_and_view_receipt(self):
+        """Every queued event validates against schema/event-v1.json (1.4.0-shaped ones too); a harvested view picks up the sidecar."""
+        b = self.game / "shots" / "b.png"
+        png = gv._png(110, 100)
+        b.write_bytes(png)
+        made = gv.parse_ts("2026-12-07T13:00:00.000Z")
+        os.utime(b, (made, made))
+        (self.game / "shots" / "b.png.receipt.json").write_text(json.dumps(
+            {"project": "my-game", "capture_time": "2026-12-07T12:59:00Z", "shot_id": "sp-07", "map": "ColdStake",
+             "camera": {"position": [1, 2, 3], "coords": "unity", "units": "m"}}))
+        f = self.claude_file(self.game, "game2")
+        f.write_text(self.claude_turn(self.game, "v1", "2026-12-07T13:05:00.000Z", png, b, "Looks fine."))
+        old = time.time() - 3600
+        os.utime(f, (old, old))
+        gv.harvest()
+        evs = [json.loads(p.read_text()) for p in gv.QEVT.glob("*.json")]
+        views = [e for e in evs if e["kind"] == "view" and e.get("capture")]
+        self.assertEqual(len(views), 1)
+        self.assertEqual(views[0]["capture"]["receipts"][0]["receipt"]["shot_id"], "sp-07")
+        self.assertEqual(views[0]["capture"]["receipts"][0]["image"], 0)
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest("jsonschema not installed")
+        schema = json.loads((Path(gv.__file__).parent / "schema" / "event-v1.json").read_text())
+        v = jsonschema.Draft202012Validator(schema)
+        old_style = [e for e in evs if "capture" not in e]
+        self.assertTrue(old_style)
+        for e in evs:
+            e.pop("_local", None)
+            v.validate(e)
+
     def test_3_hook(self):
         def call(payload):
             out = io.StringIO()
